@@ -17,11 +17,15 @@ ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "ATLAS-AI-MPF-v1.4.0.zip"
 
 EXCLUDE_DIRS = {
-    ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    ".git", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache",
     "__pycache__", "logs", "screenshots", "debug", "reports", "profiles",
+    "checkpoints", "build", "dist",
 }
-EXCLUDE_SUFFIXES = {".pyc", ".zip", ".log", ".db"}
-EXCLUDE_FILES = {"memory.db"}
+EXCLUDE_SUFFIXES = {
+    ".pyc", ".pyo", ".zip", ".log", ".db", ".sqlite", ".sqlite3",
+    ".local", ".xlsx", ".msi", ".mp4", ".key", ".pem",
+}
+EXCLUDE_FILES = {"memory.db", ".env"}
 
 
 def iter_files() -> list[Path]:
@@ -34,7 +38,9 @@ def iter_files() -> list[Path]:
                 continue
             if path.suffix.lower() in EXCLUDE_SUFFIXES:
                 continue
-            if path.name in EXCLUDE_FILES:
+            if path.name in EXCLUDE_FILES or (
+                path.name.startswith(".env.") and path.name != ".env.example"
+            ):
                 continue
             files.append(path)
     return sorted(files)

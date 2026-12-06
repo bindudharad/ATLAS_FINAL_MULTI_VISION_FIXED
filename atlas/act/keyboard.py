@@ -104,6 +104,12 @@ class HumanKeyboard:
         self.press("enter")
 
     def escape(self) -> None:
+        try:
+            from atlas.act.hotkeys import suppress_escape_hotkey
+
+            suppress_escape_hotkey(0.25)
+        except Exception:
+            pass
         self.press("escape")
 
     def backspace(self, count: int = 1) -> None:

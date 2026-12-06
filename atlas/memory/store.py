@@ -27,7 +27,21 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS record_lifecycle (
+    record_key   TEXT PRIMARY KEY,
+    state        TEXT NOT NULL,
+    updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    details      TEXT NOT NULL DEFAULT ''
+);
 """
+
+#: Lifecycle states that prohibit automatic re-submission of the same record_key.
+RECORD_LOCKED_STATES: frozenset[str] = frozenset({
+    "SUBMITTED",
+    "CONFIRMED",
+    "NEXT_RECORD_READY",
+    "UNCERTAIN",
+})
 
 
 class MemoryStore:
@@ -102,8 +116,60 @@ class MemoryStore:
             self._conn.commit()
 
     def get_meta(self, key: str, default: str | None = None) -> str | None:
-        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row is not None else default
+
+    # -- persistent record lifecycle / duplicate-submit protection -----------
+
+    def set_record_state(self, record_key: str, state: str, details: str = "") -> None:
+        """Persist lifecycle state for ``record_key`` (e.g. App No) to prevent
+        duplicate submissions across retries or restarts."""
+        key = (record_key or "").strip()
+        st = (state or "").strip().upper()
+        if not key or not st:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO record_lifecycle (record_key, state, details) VALUES (?, ?, ?)
+                ON CONFLICT(record_key) DO UPDATE SET
+                    state = excluded.state,
+                    details = excluded.details,
+                    updated_at = datetime('now')
+                """,
+                (key, st, str(details or "")[:500]),
+            )
+            self._conn.commit()
+
+    def get_record_state(self, record_key: str) -> str | None:
+        key = (record_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state FROM record_lifecycle WHERE record_key = ?", (key,)
+            ).fetchone()
+        return str(row["state"]) if row is not None else None
+
+    def is_record_locked_from_resubmit(self, record_key: str) -> bool:
+        """Return True if ``record_key`` was already SUBMITTED, CONFIRMED,
+        NEXT_RECORD_READY, or left in an UNCERTAIN upload state."""
+        st = self.get_record_state(record_key)
+        return st in RECORD_LOCKED_STATES
+
+    def clear_record_state(self, record_key: str) -> None:
+        key = (record_key or "").strip()
+        if not key:
+            return
+        with self._lock:
+            self._conn.execute("DELETE FROM record_lifecycle WHERE record_key = ?", (key,))
+            self._conn.commit()
+
+    def all_record_states(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT record_key, state FROM record_lifecycle").fetchall()
+        return {str(r["record_key"]): str(r["state"]) for r in rows}
 
     def close(self) -> None:
         with self._lock:

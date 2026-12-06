@@ -700,11 +700,38 @@ class Assistant:
             excel_path=self._config.workflow.excel_path,
             require_upload_approval=self._config.workflow.require_upload_approval,
             dialog_button_clicker=self._click_mpf_dialog_button,
+            mpf_source_reader=self._read_mpf_source_panel if isinstance(self._target, DesktopTarget) else None,
+            max_screenshots=self._config.observe.max_screenshots,
             **kwargs,  # type: ignore[arg-type]
         )
         if self._executor is not None:
             self._executor.set_reobserve(loop.reobserve_scene)
         return loop
+
+    def _read_mpf_source_panel(self, allow_ocr: bool = False) -> Any:
+        """Read & validate the left MPF source panel via the Phase 1 MpfSourceReader.
+
+        Uses fast ``mode="uia"`` (< 6 ms, zero scroll/OCR) during polling so
+        uploading/downloading modals never trigger OCR scrolling; ``allow_ocr=True``
+        enables full 4-tier fallback including scrolled PaddleOCR.
+        """
+        info = self._target.info if self._target is not None else None
+        if info is None or not info.handle:
+            return None
+        try:
+            from atlas.understanding.mpf_source_reader import MpfSourceReader
+
+            if not hasattr(self, "_mpf_source_reader") or self._mpf_source_reader is None:
+                self._mpf_source_reader = MpfSourceReader()
+            return self._mpf_source_reader.read_window(
+                int(info.handle),
+                mode="auto" if allow_ocr else "uia",
+                force=True,
+                title=info.title or "",
+            )
+        except Exception as exc:
+            logger.debug("mpf_source_reader fallback: {}", exc)
+            return None
 
     def _click_mpf_dialog_button(self, labels: tuple[str, ...]) -> bool:
         """Locate and click a matching button on the attached window or active modal dialog."""
@@ -720,10 +747,33 @@ class Assistant:
         handles = [info.handle]
         try:
             import win32gui
+            import win32process
 
+            # Strictly confine modal clicks to windows owned by the target MPF PID
+            # so ATLAS can NEVER click an arbitrary Yes button on another application.
+            target_pid = int(getattr(info, "process_id", 0) or 0)
+            if not target_pid and info.handle:
+                _, target_pid = win32process.GetWindowThreadProcessId(int(info.handle))
             fg = win32gui.GetForegroundWindow()
             if fg and fg not in handles:
-                handles.insert(0, fg)
+                if target_pid:
+                    _, fg_pid = win32process.GetWindowThreadProcessId(int(fg))
+                    if int(fg_pid) == target_pid:
+                        handles.insert(0, int(fg))
+                else:
+                    handles.insert(0, int(fg))
+            if target_pid:
+                def _enum_same_pid(w: int, _: object) -> bool:
+                    try:
+                        if w not in handles and win32gui.IsWindowVisible(w):
+                            _, pid = win32process.GetWindowThreadProcessId(w)
+                            if int(pid) == target_pid:
+                                handles.insert(0, int(w))
+                    except Exception:
+                        pass
+                    return True
+
+                win32gui.EnumWindows(_enum_same_pid, None)
         except Exception:
             pass
         mk_first = self._mouse_keyboard_first_enabled()

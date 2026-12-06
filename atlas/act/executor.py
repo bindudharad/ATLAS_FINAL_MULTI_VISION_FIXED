@@ -228,6 +228,13 @@ class ActionExecutor:
             # Never let a coincidental value read-back turn that into success:
             # recover the same field before any queue consumer can advance.
             if not result.success:
+                if attempt >= max_retries:
+                    if action.type is ActionType.SELECT:
+                        try:
+                            self._controls.press_escape()
+                        except Exception:
+                            pass
+                    break
                 with Timer() as recovery_timer:
                     decision = self._recovery.decide(
                         action, result,
@@ -235,6 +242,11 @@ class ActionExecutor:
                         verification_status="PANEL_OPEN" if action.type is ActionType.SELECT else None,
                     )
                     if decision.skip_field or decision.stop_record:
+                        if action.type is ActionType.SELECT:
+                            try:
+                                self._controls.press_escape()
+                            except Exception:
+                                pass
                         result.message = decision.reason
                         return result
                     self._apply_correction(decision, action)

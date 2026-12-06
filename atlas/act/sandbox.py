@@ -115,7 +115,8 @@ class ExecutionSandbox:
 
     def detach(self) -> None:
         """Stop watchdog and clear target."""
-        self._state = SandboxState.STOPPED
+        with self._lock:
+            self._state = SandboxState.STOPPED
         self._stop.set()
         if self._watchdog is not None:
             self._watchdog.join(timeout=2.0)
@@ -231,6 +232,8 @@ class ExecutionSandbox:
             return True, "mouse check disabled"
         target = self.validate_target()
         if target is None:
+            with self._lock:
+                self._blocked_actions += 1
             return False, "no target attached"
 
         if target.pid == 0:
@@ -238,6 +241,8 @@ class ExecutionSandbox:
             # clicks to the recorded client rect (absolute screen coordinates).
             if target.client_rect and self._point_in_client_rect(x, y, target):
                 return True, "ok (inside client rect)"
+            with self._lock:
+                self._blocked_actions += 1
             return False, "click outside target client rect"
 
         try:
@@ -282,6 +287,8 @@ class ExecutionSandbox:
         # so clicks never escape the recorded target area.
         if target.client_rect and self._point_in_client_rect(x, y, target):
             return True, "ok (inside client rect)"
+        with self._lock:
+            self._blocked_actions += 1
         return False, "click outside target window"
 
     def validate_keyboard(self) -> tuple[bool, str]:
@@ -300,8 +307,12 @@ class ExecutionSandbox:
                     time.sleep(0.2)
                     fg = win32gui.GetForegroundWindow()
                     if not self._window_belongs_to_target(fg, target):
+                        with self._lock:
+                            self._blocked_actions += 1
                         return False, f"foreground != target"
                 else:
+                    with self._lock:
+                        self._blocked_actions += 1
                     return False, f"focus lost"
         except Exception as exc:
             logger.debug("validate_keyboard error: {}", exc)

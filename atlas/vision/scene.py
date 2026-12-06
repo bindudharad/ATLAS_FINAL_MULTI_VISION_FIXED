@@ -53,6 +53,7 @@ class SceneAnalyzer:
     def __init__(self, provider: VisionProvider, cache_ttl: float = 2.0, cache_size: int = 32) -> None:
         self._provider = provider
         self._cache_ttl = cache_ttl
+        self._cache_size = max(1, int(cache_size))
         self._cache: dict[str, tuple[float, SceneDescription]] = {}
 
     @property
@@ -69,6 +70,9 @@ class SceneAnalyzer:
         else:
             scene = self._provider.describe(capture.image, window_title=window_title, url=url)
             scene.screen_offset = capture.offset
+            if len(self._cache) >= self._cache_size:
+                oldest_key = min(self._cache.items(), key=lambda kv: kv[1][0])[0]
+                self._cache.pop(oldest_key, None)
             self._cache[key] = (now, scene)
         duration = (time.perf_counter() - start) * 1000.0
         return SceneAnalysis(scene=scene, capture=capture, duration_ms=duration)

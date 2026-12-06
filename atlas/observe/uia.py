@@ -1950,6 +1950,7 @@ class UiaBackend:
         #    (< 1 ms, zero COM tree walk, zero state mutation!).
         rkey = (handle, (field_bbox.x, field_bbox.y, field_bbox.width, field_bbox.height))
         cached_node = getattr(self, "_bbox_node_cache", {}).get(rkey)
+        combo_h = 0
         if (
             cached_node is not None
             and cached_node.handle
@@ -1957,6 +1958,30 @@ class UiaBackend:
             and _is_valid_win32_window(cached_node.handle)
         ):
             combo_h = int(cached_node.handle)
+        elif handle and _is_valid_win32_window(handle):
+            try:
+                import win32gui
+
+                cx, cy = field_bbox.center
+                hits: list[int] = []
+
+                def _find_cb(c: int, _: Any) -> bool:
+                    try:
+                        if "combobox" in (win32gui.GetClassName(c) or "").lower() and win32gui.IsWindowVisible(c):
+                            l, t, r, b = win32gui.GetWindowRect(c)
+                            if l <= cx < r and t <= cy < b:
+                                hits.append(int(c))
+                                return False
+                    except Exception:
+                        pass
+                    return True
+
+                win32gui.EnumChildWindows(int(handle), _find_cb, None)
+                if hits:
+                    combo_h = hits[0]
+            except Exception:
+                pass
+        if combo_h:
             CB_GETDROPPEDSTATE = 0x0157
             if _send_message_w(combo_h, CB_GETDROPPEDSTATE, 0, 0) == 0:
                 return None
@@ -2194,7 +2219,7 @@ class UiaBackend:
                         seen_buttons += 1
                         if not win32gui.IsWindowVisible(child) or not win32gui.IsWindowEnabled(child):
                             return True
-                        txt = (_win32_dtp_text(child) or win32gui.GetWindowText(child) or "").strip().lower()
+                        txt = (_win32_dtp_text(child) or win32gui.GetWindowText(child) or "").replace("&", "").strip().lower()
                         if txt in wanted:
                             l, t, r, b = win32gui.GetWindowRect(child)
                             if r > l and b > t:
@@ -2216,7 +2241,7 @@ class UiaBackend:
             pass
         try:
             for btn in self.buttons(handle):
-                name = (btn.name or "").strip().lower()
+                name = (btn.name or "").replace("&", "").strip().lower()
                 if name in wanted and btn.enabled and btn.rect is not None:
                     return btn.rect
         except Exception:
@@ -2231,25 +2256,22 @@ class UiaBackend:
             import ctypes
             import win32gui
 
-            node = self._cached_node_at(handle, bbox)
-            combo_h = int(node.handle) if (node is not None and node.handle) else 0
-            if not combo_h:
-                cx, cy = bbox.center
-                hits: list[int] = []
+            cx, cy = bbox.center
+            hits: list[int] = []
 
-                def _cb(c: int, _: Any) -> bool:
-                    try:
-                        if "combobox" in (win32gui.GetClassName(c) or "").lower() and win32gui.IsWindowVisible(c):
-                            l, t, r, b = win32gui.GetWindowRect(c)
-                            if l <= cx < r and t <= cy < b:
-                                hits.append(int(c))
-                                return False
-                    except Exception:
-                        pass
-                    return True
+            def _cb(c: int, _: Any) -> bool:
+                try:
+                    if "combobox" in (win32gui.GetClassName(c) or "").lower() and win32gui.IsWindowVisible(c):
+                        l, t, r, b = win32gui.GetWindowRect(c)
+                        if l <= cx < r and t <= cy < b:
+                            hits.append(int(c))
+                            return False
+                except Exception:
+                    pass
+                return True
 
-                win32gui.EnumChildWindows(int(handle), _cb, None)
-                combo_h = hits[0] if hits else 0
+            win32gui.EnumChildWindows(int(handle), _cb, None)
+            combo_h = hits[0] if hits else 0
             if not combo_h:
                 return None
 
@@ -2308,7 +2330,7 @@ class UiaBackend:
                         seen_win32_buttons += 1
                         if not win32gui.IsWindowVisible(child) or not win32gui.IsWindowEnabled(child):
                             return True
-                        txt = (_win32_dtp_text(child) or win32gui.GetWindowText(child) or "").strip().lower()
+                        txt = (_win32_dtp_text(child) or win32gui.GetWindowText(child) or "").replace("&", "").strip().lower()
                         if txt in wanted:
                             matched_hwnd.append(child)
                             return False
@@ -2331,7 +2353,7 @@ class UiaBackend:
             pass
         try:
             for btn in self.buttons(handle):
-                name = (btn.name or "").strip().lower()
+                name = (btn.name or "").replace("&", "").strip().lower()
                 if name in wanted and btn.enabled:
                     if btn.handle and _win32_button_click(btn.handle):
                         return True

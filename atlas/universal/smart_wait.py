@@ -89,9 +89,9 @@ class SmartWait:
 
         def _changed() -> bool:
             try:
-                from atlas.web.fields import form_fingerprint_js
+                from atlas.web.fields import field_fingerprint_js
 
-                current = page.evaluate(form_fingerprint_js())
+                current = page.evaluate(field_fingerprint_js())
                 return current != baseline
             except Exception:
                 return False

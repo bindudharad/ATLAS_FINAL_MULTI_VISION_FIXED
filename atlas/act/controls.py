@@ -434,6 +434,7 @@ class ControlEngine(ControlInterface):
         visual_option_selector: VisualDropdownSelector | None = None,
         button_invoker: Callable[[BBox], bool] | None = None,
         popup_rect_provider: Callable[[BBox], BBox | None] | None = None,
+        option_cache_reader: Callable[[BBox, str | None], list[str] | None] | None = None,
         mouse_keyboard_first: bool = False,
     ) -> None:
         self._mouse = mouse
@@ -452,6 +453,7 @@ class ControlEngine(ControlInterface):
         self._visual_option_selector = visual_option_selector
         self._button_invoker = None if self._mouse_keyboard_first else button_invoker
         self._popup_rect_provider = popup_rect_provider
+        self._option_cache_reader = option_cache_reader
         self._selection_panel_open = False
         self._last_focused_bbox: BBox | None = None
 
@@ -532,6 +534,32 @@ class ControlEngine(ControlInterface):
 
         strict = is_sensitive_dropdown(field_id)
 
+        # Early O(1) read-only short-circuit for sensitive dropdowns BEFORE any
+        # mouse wheel or keyboard arrow touches the WinForms DropDownList (which
+        # can mutate SelectedIndex from -1 to 0 even if Escape is pressed).
+        known_options = list(options) if options else []
+        if strict and not known_options and self._option_cache_reader is not None and bbox is not None:
+            try:
+                cached_opts = self._option_cache_reader(bbox, field_id)
+                if cached_opts:
+                    known_options = list(cached_opts)
+            except Exception:
+                pass
+        if (
+            strict
+            and (self._option_setter is not None or self._mouse_keyboard_first)
+            and known_options
+            and self._find_option_index(known_options, value_str, strict=True) is None
+        ):
+            try:
+                self._keyboard.escape()
+            except Exception:
+                pass
+            return ControlOutcome(
+                ok=False,
+                evidence=f"option {value_str!r} not in options for sensitive dropdown {field_id!r}; manual review required",
+            )
+
         # Method 1a: Visible rendered option click (+ bounded mouse-wheel scroll
         # inside open dropdown popup in Mouse+Keyboard-First mode, supporting
         # both downward-opening and upward-opening popups).
@@ -546,6 +574,23 @@ class ControlEngine(ControlInterface):
                 self._mouse.click(*option_bbox.center)
                 return self._selection_complete(field_id, value_str, "visible-option-click", bbox)
 
+            # Fast Mouse+Keyboard-First path for off-viewport options inside long
+            # WinForms DropDownLists (District, Cast, Sub Cast, Education, Annual
+            # Income): real mouse click + Home -> First-Letter Jump + PageDown seek
+            # selects in < 0.15s instead of 80 wheel-scroll steps (~8s), while
+            # remaining 100% read-back verified. For sensitive dropdowns we only
+            # run this ahead of popup wheel-scroll when known_options already
+            # verified the exact option exists (read-only check above).
+            if (
+                self._mouse_keyboard_first
+                and self._value_reader is not None
+                and (not strict or bool(known_options))
+            ):
+                if self._select_by_verified_keyboard(
+                    bbox, value_str, field_id, options=known_options or options, max_steps=400,
+                ):
+                    return self._selection_complete(field_id, value_str, "verified-keyboard", bbox)
+
             if self._mouse_keyboard_first and self._popup_rect_provider is not None:
                 popup_rect = None
                 try:
@@ -557,7 +602,7 @@ class ControlEngine(ControlInterface):
                     # exact option becomes visible, then click it directly.
                     # Never mutates SelectedIndex if absent — Escape cancels cleanly!
                     cx, cy = popup_rect.center
-                    for _ in range(25):
+                    for _ in range(80):
                         self._mouse.scroll_at(cx, cy, "down", 5)
                         time.sleep(0.015)
                         try:
@@ -609,10 +654,14 @@ class ControlEngine(ControlInterface):
             )
 
         # Method 3 (verified mouse-click + keyboard navigation):
-        # Click dropdown to focus/open, Home + PageDown/Down with live read-back,
-        # and press Enter ONLY when exact_option_match succeeds.
+        # Click dropdown to focus/open, use first-letter jump + option-index seek
+        # + Home/Down fallback with live read-back, and press Enter ONLY when
+        # exact_option_match succeeds. Handles 600–1,000+ item MPF catalogs
+        # (District, Cast, Sub Cast, Education) and 1-row clipped popups cleanly.
         if self._value_reader is not None and bbox is not None:
-            if self._select_by_verified_keyboard(bbox, value_str, field_id, max_steps=140):
+            if self._select_by_verified_keyboard(
+                bbox, value_str, field_id, options=options, max_steps=400,
+            ):
                 return self._selection_complete(field_id, value_str, "verified-keyboard", bbox)
 
         # Method 4 (visual OCR scrolling fallback — supports upward & downward popups).
@@ -666,14 +715,88 @@ class ControlEngine(ControlInterface):
         return self._selection_complete(field_id, value_str, f"typed option {value_str!r}", bbox)
 
     def _select_by_verified_keyboard(
-        self, bbox: BBox, value_str: str, field_id: str | None = None, max_steps: int = 140,
+        self,
+        bbox: BBox,
+        value_str: str,
+        field_id: str | None = None,
+        options: list[str] | None = None,
+        max_steps: int = 400,
     ) -> bool:
-        """Click dropdown to focus, reset with Home, step Down while reading
-        back the highlighted value via ``value_reader``, and press Enter ONLY
-        when ``exact_option_match`` succeeds."""
+        """Click dropdown to focus and select ``value_str`` via real keyboard
+        navigation verified by ``value_reader`` before pressing Enter.
+
+        Supports huge 600–1,000+ item WinForms DropDownLists (e.g. District,
+        Cast, Sub Cast, Education) via:
+        1. First-letter jump + prefix sweep (native WinForms DropDownList
+           behaviour: pressing 'k' jumps straight to the 'K...' block).
+        2. Optional index-guided ``PageDown`` seek when read-only ``options``
+           is known.
+        3. Bounded ``Home`` + ``Down`` fallback scan.
+        """
         self._ensure_focus(bbox, force=self._mouse_keyboard_first)
         self._keyboard.press("home")
-        last_seen: str | None = None
+        observed_home = self._read_current_value(bbox)
+        if observed_home is not None and exact_option_match(observed_home, value_str):
+            self._keyboard.enter()
+            return True
+
+        # Phase A: First-letter jump from Home (always lands on FIRST matching prefix item
+        # inside giant 600-1,000+ item alphabetical WinForms DropDownLists)
+        stripped = value_str.strip()
+        first_ch = stripped[0].lower() if stripped and stripped[0].isascii() and stripped[0].isalnum() else ""
+        if first_ch:
+            self._keyboard.press(first_ch)
+            observed = self._read_current_value(bbox)
+            if observed is not None and exact_option_match(observed, value_str):
+                self._keyboard.enter()
+                return True
+            if observed and observed.strip().lower().startswith(first_ch):
+                last_seen = observed
+                stalls = 0
+                for _ in range(min(max_steps, 250)):
+                    self._keyboard.press("down")
+                    observed = self._read_current_value(bbox)
+                    if observed is not None and exact_option_match(observed, value_str):
+                        self._keyboard.enter()
+                        return True
+                    if observed is None or observed == last_seen:
+                        stalls += 1
+                        if stalls >= 3:
+                            break
+                    else:
+                        stalls = 0
+                        # Left the target letter block in an alphabetical list
+                        if not observed.strip().lower().startswith(first_ch):
+                            break
+                    last_seen = observed
+
+            # Reset to Home before Phase B fallback scan
+            self._keyboard.press("home")
+
+        # Phase B: Optional PageDown seek + sequential Down scan
+        if options:
+            target_idx = self._find_option_index(options, value_str, strict=True)
+            if target_idx is not None and target_idx > 12:
+                # Jump near the target in coarse PageDown leaps (typically 8 rows/page)
+                for _ in range(max(0, (target_idx - 8) // 8)):
+                    self._keyboard.press("pagedown")
+                    obs_pg = self._read_current_value(bbox)
+                    if obs_pg is not None and exact_option_match(obs_pg, value_str):
+                        self._keyboard.enter()
+                        return True
+                    if obs_pg is not None:
+                        cur_idx = self._find_option_index(options, obs_pg, strict=True)
+                        if cur_idx is not None and cur_idx >= target_idx:
+                            # Overshot slightly — walk Up to exact index
+                            for _ in range(min(30, cur_idx - target_idx + 4)):
+                                self._keyboard.press("up")
+                                obs_up = self._read_current_value(bbox)
+                                if obs_up is not None and exact_option_match(obs_up, value_str):
+                                    self._keyboard.enter()
+                                    return True
+                            break
+
+        last_seen = None
         stalls = 0
         for step in range(max_steps):
             if step > 0:

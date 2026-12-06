@@ -174,6 +174,7 @@ class ObserveConfig:
     )
     capture_format: str = field(default_factory=_f("OBSERVE_CAPTURE_FORMAT", "png"))
     screenshot_dir: Path = field(default_factory=lambda: Path(_env("OBSERVE_SCREENSHOT_DIR", "screenshots")))
+    max_screenshots: int = field(default_factory=_fi("OBSERVE_MAX_SCREENSHOTS", 200))
 
 
 @dataclass(frozen=True)
@@ -258,6 +259,7 @@ class ControllerConfig:
     """Controller (command server) configuration."""
 
     command_port: int = field(default_factory=_fi("CONTROLLER_COMMAND_PORT", 19768))
+    api_token: str = field(default_factory=_f("CONTROLLER_API_TOKEN", ""))
 
 
 @dataclass(frozen=True)
@@ -339,18 +341,28 @@ class AppConfig:
         for path in (self.observe.screenshot_dir, self.log.folder):
             path.mkdir(parents=True, exist_ok=True)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, redact_secrets: bool = True) -> dict[str, Any]:
+        vision_d = _asdict(self.vision)
+        reasoning_d = _asdict(self.reasoning)
+        controller_d = _asdict(self.controller)
+        if redact_secrets:
+            if vision_d.get("api_key"):
+                vision_d["api_key"] = "***REDACTED***"
+            if reasoning_d.get("api_key"):
+                reasoning_d["api_key"] = "***REDACTED***"
+            if controller_d.get("api_token"):
+                controller_d["api_token"] = "***REDACTED***"
         return {
             "debug": self.debug,
-            "vision": _asdict(self.vision),
-            "reasoning": _asdict(self.reasoning),
+            "vision": vision_d,
+            "reasoning": reasoning_d,
             "ocr": _asdict(self.ocr),
             "mouse": _asdict(self.mouse),
             "typing": _asdict(self.typing),
             "observe": _asdict(self.observe),
             "workflow": _asdict(self.workflow),
             "overlay": _asdict(self.overlay),
-            "controller": _asdict(self.controller),
+            "controller": controller_d,
             "memory": _asdict(self.memory),
             "log": _asdict(self.log),
             "plugins": _asdict(self.plugins),

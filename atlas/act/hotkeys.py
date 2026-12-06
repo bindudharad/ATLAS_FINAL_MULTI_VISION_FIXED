@@ -14,9 +14,27 @@ the target application does not have focus.
 from __future__ import annotations
 
 import threading
+import time
 from typing import Callable
 
 from atlas.core.logging import logger
+
+_ESCAPE_SUPPRESS_LOCK = threading.Lock()
+_ESCAPE_SUPPRESSED_UNTIL = 0.0
+
+
+def suppress_escape_hotkey(duration_s: float = 0.25) -> None:
+    """Temporarily ignore the global ESC pause hotkey during programmatic Escape presses."""
+    global _ESCAPE_SUPPRESSED_UNTIL
+    deadline = time.monotonic() + max(0.0, float(duration_s))
+    with _ESCAPE_SUPPRESS_LOCK:
+        if deadline > _ESCAPE_SUPPRESSED_UNTIL:
+            _ESCAPE_SUPPRESSED_UNTIL = deadline
+
+
+def _is_escape_suppressed() -> bool:
+    with _ESCAPE_SUPPRESS_LOCK:
+        return time.monotonic() < _ESCAPE_SUPPRESSED_UNTIL
 
 try:
     import win32api
@@ -95,6 +113,8 @@ class HotkeyManager:
                     if msg and msg[0] and msg[2] == win32con.WM_HOTKEY:
                         hotkey_id = msg[3]
                         name = hotkey_map.get(hotkey_id, (None,))[0]
+                        if hotkey_id == 1 and _is_escape_suppressed():
+                            continue
                         if name and name in self._callbacks:
                             try:
                                 self._callbacks[name]()

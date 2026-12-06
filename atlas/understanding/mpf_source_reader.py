@@ -1294,8 +1294,10 @@ class MpfSourceReader:
                 cached.timings.cache_hit = True
                 return cached
 
-        # Channel 3: Batched local OCR + adaptive real mouse-wheel left scrolling
-        if mode == "ocr" or not observations or (not bottom_reached and mode == "auto"):
+        # Channel 3: Batched local OCR + adaptive real mouse-wheel left scrolling.
+        # NEVER invoke PaddleOCR when caller explicitly requested mode == "uia"
+        # (e.g. fast submit/modal polling where the left panel is temporarily hidden).
+        if mode == "ocr" or (mode == "auto" and (not observations or not bottom_reached)):
             ocr_obs, ocr_excl, ocr_bottom = self._extract_ocr_scrolled_channel(hwnd, panel, timings)
             observations.extend(ocr_obs)
             excluded_chrome.extend(ocr_excl)

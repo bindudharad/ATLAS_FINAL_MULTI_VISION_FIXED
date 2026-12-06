@@ -1,0 +1,20 @@
+# ATLAS AI pinned dependency lock (verified on Windows Python 3.10.11)
+pyautogui==0.9.54
+mss==10.0.0
+Pillow==11.1.0
+numpy==1.26.2
+loguru==0.7.3
+python-dotenv==1.0.0
+pywin32==311
+comtypes==1.4.16
+pywinauto==0.6.9
+opencv-python==4.11.0.86
+psutil==5.9.8
+pyperclip==1.11.0
+rapidfuzz==3.11.0
+pydantic==2.14.1
+requests==2.32.3
+playwright==1.61.0
+paddleocr==2.9.1
+onnxruntime==1.23.2
+openpyxl==3.1.5

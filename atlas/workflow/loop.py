@@ -292,6 +292,9 @@ class AgentLoop:
         require_upload_approval: bool = False,
         upload_approval_callback: Callable[[dict], bool] | None = None,
         dialog_button_clicker: Callable[[tuple[str, ...]], bool] | None = None,
+        mpf_source_reader: Callable[[], Any] | None = None,
+        prevent_duplicate_submit: bool = True,
+        max_screenshots: int = 200,
     ) -> None:
         self._target = target
         self._source_reader = source_reader
@@ -346,6 +349,11 @@ class AgentLoop:
         #: Optional helper to click native modal buttons (e.g. "Yes" on
         #: Upload Member Profile Confirmation, or "Load Another Form").
         self._dialog_button_clicker = dialog_button_clicker
+        #: Optional Phase 1 MpfSourceReader callback returning MpfSourceExtractionResult.
+        self._mpf_source_reader_cb = mpf_source_reader
+        self._prevent_duplicate_submit = bool(prevent_duplicate_submit)
+        self._max_screenshots = max(0, int(max_screenshots))
+        self.last_source_validation: dict | None = None
         self.last_validation_report: dict | None = None
         #: Consecutive scroll-method failures per panel (LEFT/RIGHT). When a
         #: panel's structured scroll (pattern/wheel/drag/keyboard/override)
@@ -386,7 +394,7 @@ class AgentLoop:
         self._ctx: RecordContext | None = None
         #: How long to wait (UIA-first, no VLM) for the form to reset after a
         #: submit click before falling back to a single VLM confirmation.
-        self._submit_reset_timeout: float = 45.0
+        self._submit_reset_timeout: float = 90.0
         #: Expected record count (from --records), used for batch logging.
         self._records_expected: int = 0
         if self._executor is not None:
@@ -999,7 +1007,10 @@ class AgentLoop:
                 )
                 self._snapshot("before-retry", index, key)
                 for target in list(queue.items):
-                    if target.source_backed and (target.failed or target.status is FieldStatus.RETRY_PENDING):
+                    if target.source_backed and (
+                        target.failed
+                        or target.status in (FieldStatus.RETRY_PENDING, FieldStatus.FILLED)
+                    ):
                         queue.mark_status(target, FieldStatus.RETRY_PENDING, "completeness pass retry")
                         target.retries = 0
                 extra = self._fill_from_queue(queue, index, perf, record, timings)
@@ -1702,8 +1713,45 @@ class AgentLoop:
             pass
         return ""
 
+    def _record_lifecycle(self, record_key: str, state: str, details: str = "") -> None:
+        """Persist per-record lifecycle state into MemoryStore when available."""
+        key = (record_key or "").strip()
+        if not key or self._memory is None:
+            return
+        setter = getattr(self._memory, "set_record_state", None)
+        if callable(setter):
+            try:
+                setter(key, state, details)
+            except Exception as exc:
+                logger.debug("record lifecycle persist failed ({} -> {}): {}", key, state, exc)
+
+    def _is_duplicate_submission(self, record_key: str) -> str | None:
+        """Return locking lifecycle state if ``record_key`` must NOT be re-submitted."""
+        key = (record_key or "").strip()
+        if not self._prevent_duplicate_submit or not key or self._memory is None:
+            return None
+        checker = getattr(self._memory, "is_record_locked_from_resubmit", None)
+        getter = getattr(self._memory, "get_record_state", None)
+        if callable(checker) and checker(key):
+            return str(getter(key) or "SUBMITTED") if callable(getter) else "SUBMITTED"
+        return None
+
     def _submit_field_driven(self, record: SourceRecord, index: int) -> ActionResult | None:
         """Click Upload Details, confirm MPF dialog, detect upload status, and advance."""
+        rec_key = (record.record_key or "").strip()
+        locked_state = self._is_duplicate_submission(rec_key)
+        if locked_state is not None:
+            msg = (
+                f"duplicate submission blocked for App No={rec_key!r} "
+                f"(persisted lifecycle state={locked_state}); human review required"
+            )
+            logger.warning("record {}: {}", index, msg)
+            return ActionResult(
+                action=Action(type=ActionType.SUBMIT, reason="duplicate submit blocked"),
+                success=False,
+                verified=False,
+                message=msg,
+            )
         self._scroll_upload_button_into_view()
         field_map = self._field_map
         if field_map is None or field_map.upload_button is None or field_map.upload_button.rect is None:
@@ -1718,6 +1766,7 @@ class AgentLoop:
             expected="clicked submit",
             reason="click submit button after filling the form",
         )
+        self._record_lifecycle(rec_key, "APPROVED", f"record={index}")
         self._bus.publish(EventType.UPLOADING, action.to_dict())
         self._set(AgentState.READY_TO_SUBMIT, "READY_TO_SUBMIT")
         self._last_field = action.field_id or action.reason
@@ -1726,6 +1775,10 @@ class AgentLoop:
         if not result.ok:
             result.success = False
             return result
+
+        # Persist SUBMITTED immediately before confirming Yes so a crash or
+        # network timeout can NEVER cause a silent duplicate upload on restart.
+        self._record_lifecycle(rec_key, "SUBMITTED", f"record={index} clicked upload")
 
         # Handle MPF v7.3's "Upload Member Profile Confirmation" (Yes / No) modal
         # with bounded polling so delayed confirmation dialogs (confirm_delay_ms) work.
@@ -1743,8 +1796,17 @@ class AgentLoop:
         need_next = self._max_records == 0 or index < self._max_records
         verified_ok = self._verify_submit(record, click_load_next=need_next, confirmed_modal=yes_clicked)
         if verified_ok:
+            self._record_lifecycle(
+                rec_key,
+                "NEXT_RECORD_READY" if need_next else "CONFIRMED",
+                f"record={index} verified",
+            )
             self._bus.publish(EventType.UPLOAD_COMPLETED, result.to_dict())
-            self._snapshot("after-upload", index, record.record_key or "")
+            self._snapshot("after-upload", index, rec_key)
+        else:
+            # Keep record locked as UNCERTAIN so retries/restarts investigate
+            # instead of blindly double-uploading!
+            self._record_lifecycle(rec_key, "UNCERTAIN", f"record={index} verify_submit=False")
         result.success = verified_ok
         return result
 
@@ -1808,14 +1870,19 @@ class AgentLoop:
                     if click_load_next:
                         if self._click_dialog_button(("load another form",)):
                             clicked_next = True
-                            # Reset deadline for download transition
-                            deadline = max(deadline, time.time() + min(10.0, self._submit_reset_timeout))
+                            # Reset deadline for download transition (observed ~32s in real MPF v7.3)
+                            deadline = max(deadline, time.time() + self._submit_reset_timeout)
                             time.sleep(min(0.05, max(0.01, self._next_poll)))
                             continue
                     else:
                         # Final record uploaded cleanly — no need to load another.
                         self._invalidate_stale_state()
                         return True
+                # While an uploading/downloading progress modal is actively
+                # covering the form, avoid reading the hidden left source panel.
+                if "uploading" in blob or "downloading" in blob:
+                    time.sleep(min(0.05, max(0.01, self._next_poll)))
+                    continue
 
             # Check if the source record has transitioned to a new record.
             next_record = self._read_source_uia_only()
@@ -3001,6 +3068,10 @@ class AgentLoop:
         try:
             if self._capture_callback(path):
                 log_screenshot(path, context)
+                if self._max_screenshots > 0:
+                    from atlas.vision.capture import prune_old_screenshots
+
+                    prune_old_screenshots(folder, self._max_screenshots)
                 return path
         except Exception as exc:
             logger.debug("screenshot {} failed: {}", context, exc)
@@ -3352,13 +3423,23 @@ class AgentLoop:
         return [(label, record.pairs.get(label, "")) for label in record.ordered_labels]
 
     def _read_source_uia_only(self) -> SourceRecord | None:
-        """Read the left source panel using ONLY UIA (no VLM, no OCR).
+        """Read the left source panel using Phase 1 ``MpfSourceReader`` (when
+        wired for desktop MPF windows) with fallback to UIA ``pair_source_pairs``.
 
-        Live MPF exposes the source label/value rows as sibling UIA text nodes,
-        so ``pair_source_pairs`` can pair them without an image read. Used for
-        cheap per-poll reset/new-record detection after a submit. Returns None
-        while the left panel is loading/cleared, so callers keep waiting.
+        Returns None while the left panel is loading/cleared, so callers keep waiting.
         """
+        if self._mpf_source_reader_cb is not None:
+            try:
+                ext = self._mpf_source_reader_cb()
+                if ext is not None:
+                    src_rec = ext.to_source_record() if hasattr(ext, "to_source_record") else None
+                    val = getattr(ext, "validation", None)
+                    if val is not None and hasattr(val, "to_dict"):
+                        self.last_source_validation = val.to_dict()
+                    if src_rec is not None and src_rec.pairs:
+                        return src_rec
+            except Exception as exc:
+                logger.debug("mpf_source_reader callback failed; falling back to UIA pairs: {}", exc)
         if self._field_map_refresh is None or self._field_map is None or not self._field_map.has_source:
             return None
         try:

@@ -7,6 +7,8 @@ default interaction-method ordering for a field type.
 
 from __future__ import annotations
 
+from typing import Any
+
 from atlas.vision.models import ElementType
 
 

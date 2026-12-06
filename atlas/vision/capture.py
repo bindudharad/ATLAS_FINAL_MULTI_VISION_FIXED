@@ -249,6 +249,38 @@ class ScreenGrabber:
             pass
 
 
+def prune_old_screenshots(directory: Any, max_files: int = 200) -> int:
+    """Enforce bounded screenshot disk retention by removing oldest ``*.png`` files.
+
+    Never raises. Returns the number of files deleted.
+    """
+    if max_files <= 0:
+        return 0
+    try:
+        from pathlib import Path
+
+        folder = Path(directory)
+        if not folder.is_dir():
+            return 0
+        files = sorted(
+            (p for p in folder.glob("*.png") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        excess = len(files) - int(max_files)
+        if excess <= 0:
+            return 0
+        removed = 0
+        for stale in files[:excess]:
+            try:
+                stale.unlink()
+                removed += 1
+            except Exception:
+                pass
+        return removed
+    except Exception:
+        return 0
+
+
 class WindowGeometry:
     """Windows API helpers for locating windows and their client areas."""
 

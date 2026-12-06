@@ -70,6 +70,10 @@ def make_fast_desktop_config(
             cfg.mouse,
             fast_mode=fast_mode,
         ),
+        memory=replace(
+            cfg.memory,
+            db_path=":memory:",
+        ),
         workflow=replace(
             cfg.workflow,
             verify_after_action=verify_after_action,

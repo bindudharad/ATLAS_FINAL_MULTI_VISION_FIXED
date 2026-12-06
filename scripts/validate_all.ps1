@@ -70,12 +70,13 @@ Run-Stage "2. Static Syntax Verification (py_compile)" {
 }
 
 # 3. Existing Main Regression Suite (Unit + Mocked UIA + Real Web)
-Run-Stage "3. Existing Main Test Suite (excluding simulator & legacy hanging flow tests)" {
+Run-Stage "3. Existing Main Test Suite (excluding live simulator & legacy hanging flow tests)" {
     python -m pytest -p no:asyncio tests `
         --ignore=tests/test_uia_flow.py `
         --ignore=tests/test_mpf_simulator_e2e.py `
         --ignore=tests/test_mpf_stress_and_failures.py `
         --ignore=tests/test_mouse_keyboard_first.py `
+        --ignore=tests/test_mpf_source_reader_phase1.py `
         --junitxml="$JunitDir\existing_main.xml" `
         -q
 }
@@ -109,24 +110,31 @@ Run-Stage "7. Live Mouse+Keyboard-First & Pure Visual OCR Dropdown Tests" {
         -v --tb=short
 }
 
-# 8. Real Desktop WinForms Performance Benchmark
+# 8. Phase 1 Ultra-Fast Left-Panel Source Reader Suite (UIA + Visual OCR + Labels + CLI)
+Run-Stage "8. Phase 1 Left-Panel Source Reader Suite (100+ synthetic & live WinForms)" {
+    python -m pytest -p no:asyncio tests/test_mpf_source_reader_phase1.py `
+        --junitxml="$JunitDir\mpf_source_reader_phase1.xml" `
+        -v --tb=short
+}
+
+# 9. Real Desktop WinForms Performance Benchmark
 if (-not $SkipBenchmark) {
-    Run-Stage "8. Live Desktop WinForms Mouse+Keyboard Performance Benchmark ($BenchmarkRecords records x 2 modes)" {
+    Run-Stage "9. Live Desktop WinForms Mouse+Keyboard Performance Benchmark ($BenchmarkRecords records x 2 modes)" {
         python -m tools.mpf_simulator.benchmark `
             --records $BenchmarkRecords `
             --output "$ReportDir\performance_results.json"
     }
 }
 
-# 8. Check whether actual production MPF v7.3 app is running (non-invasive)
+# Check whether actual production MPF v7.3 app is running (non-invasive)
 $LiveMpfDetected = "false"
 $mpfProcs = Get-Process | Where-Object { $_.MainWindowTitle -match "MPF Form Filling Software" -and $_.MainWindowTitle -notmatch "SIMULATOR" }
 if ($mpfProcs) {
     $LiveMpfDetected = "true"
 }
 
-# 9. Generate Consolidated Validation Reports
-Run-Stage "8. Generate Consolidated Validation Reports (reports/final_validation/)" {
+# 10. Generate Consolidated Validation Reports
+Run-Stage "10. Generate Consolidated Validation Reports (reports/final_validation/)" {
     python scripts/generate_validation_reports.py `
         --out-dir "$ReportDir" `
         --junit-dir "$JunitDir" `

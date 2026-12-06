@@ -470,7 +470,7 @@ class PanelScroller:
                     bar = None
             if bar is None or bar.rect is None:
                 return False
-            cx = container.rect.center[0]
+            cx = bar.rect.center[0]
             start_y = bar.rect.top + max(4, bar.rect.height // 10)
             end_y = min(bar.rect.bottom - 2, start_y + max(1, int(pixels)))
             return bool(self._drag(int(cx), int(start_y), int(cx), int(end_y)))

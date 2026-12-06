@@ -4,4 +4,5 @@
 # Use ONE of the two:
 paddleocr>=2.7.0          # Heavier, higher accuracy on forms
 onnxruntime>=1.17.0       # Inference engine for PaddleOCR 3.x when paddlepaddle is absent
+openpyxl>=3.1.0           # Optional Excel export (--excel / WORKFLOW_EXCEL_PATH)
 # pytesseract>=0.3.10     # Lightweight alternative (requires Tesseract binary)

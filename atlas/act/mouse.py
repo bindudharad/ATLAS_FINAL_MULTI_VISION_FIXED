@@ -544,6 +544,8 @@ class PyAutoGuiDriver(InputDriver):
                     # Async PostMessage prevents deadlocking when a WinForms
                     # ComboBox modal dropdown tracking loop is active.
                     win32gui.PostMessage(h, win32con.WM_KEYDOWN, vk, lp_down)
+                    if len(k) == 1 and k.isprintable():
+                        win32gui.PostMessage(h, win32con.WM_CHAR, ord(k), lp_down)
                     win32gui.PostMessage(h, win32con.WM_KEYUP, vk, lp_up)
                     if vk in (win32con.VK_RETURN, win32con.VK_ESCAPE):
                         win32gui.PostMessage(h, 0x014F, 0, 0)  # CB_SHOWDROPDOWN(False)

@@ -191,9 +191,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
     with Assistant(config) as assistant:
         controller = Controller(assistant)
         port = args.port or config.controller.command_port
-        server = CommandServer(controller, host="127.0.0.1", port=port)
+        server = CommandServer(
+            controller,
+            host="127.0.0.1",
+            port=port,
+            api_token=config.controller.api_token or None,
+        )
         server.start()
-        print(f"ATLAS AI command server: {server.url}  (Ctrl+C to stop)")
+        token_mode = "configured CONTROLLER_API_TOKEN" if config.controller.api_token else "ephemeral session token"
+        print(f"ATLAS AI command server: {server.url}  (auth: {token_mode}, Ctrl+C to stop)")
+        if not config.controller.api_token:
+            print(f"X-Atlas-Token: {server.api_token}")
         try:
             import time
 
@@ -208,26 +216,30 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     _setup(args)
-    checks: list[tuple[str, bool, str]] = []
+    required_checks: list[tuple[str, bool, str]] = []
+    optional_checks: list[tuple[str, bool, str]] = []
 
-    def check(name: str, ok: bool, detail: str) -> None:
-        checks.append((name, ok, detail))
+    def check(name: str, ok: bool, detail: str, *, optional: bool = False) -> None:
+        (optional_checks if optional else required_checks).append((name, ok, detail))
 
     check("python >= 3.10", sys.version_info[:2] >= (3, 10), sys.version.split()[0])
 
-    for module in ("numpy", "PIL", "mss", "loguru", "rapidfuzz", "requests", "dotenv", "win32gui", "pyautogui", "pyperclip"):
+    for module in (
+        "numpy", "PIL", "mss", "loguru", "rapidfuzz", "requests",
+        "dotenv", "win32gui", "pywinauto", "cv2", "psutil", "pyautogui", "pyperclip",
+    ):
         try:
-            __import__({"PIL": "PIL", "dotenv": "dotenv"}.get(module, module))
+            __import__(module)
             check(module, True, "ok")
         except Exception as exc:
             check(module, False, str(exc))
 
-    for optional in ("cv2", "paddleocr", "playwright"):
+    for optional in ("paddleocr", "playwright", "openpyxl"):
         try:
             __import__(optional)
-            check(optional, True, "ok")
+            check(optional, True, "ok", optional=True)
         except Exception as exc:
-            check(optional, False, str(exc))
+            check(optional, False, str(exc), optional=True)
 
     try:
         import pyautogui
@@ -237,10 +249,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         check("screen size", False, str(exc))
 
     ok = True
-    for name, passed, detail in checks:
+    for name, passed, detail in required_checks:
         flag = "ok " if passed else "MISS"
         print(f"[{flag}] {name:16s} {detail}")
         ok = ok and passed
+    for name, passed, detail in optional_checks:
+        flag = "ok " if passed else "OPT "
+        print(f"[{flag}] {name:16s} {detail} (optional)")
     print(f"version: {APP_NAME} {__version__}")
     return 0 if ok else 1
 
