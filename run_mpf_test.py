@@ -71,6 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--attach-by-title", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--auto", action="store_true", help="universal attach-first: DISCOVER -> CLASSIFY -> ATTACH an existing target; never relaunches an existing browser/application, then runs the (field-driven) loop straight away")
     parser.add_argument("--excel", default="", help="path to the per-record Excel export workbook (default: WORKFLOW_EXCEL_PATH / off)")
+    parser.add_argument("--approve-upload", action="store_true", help="require explicit human approval before clicking Upload Details")
     parser.add_argument("--mapping-threshold", type=float, default=None, help="source mapping coverage threshold (0..1, default 0.95) below which MAPPING_RECOVERY runs")
     parser.add_argument("--log-level", default="INFO", help="log level (DEBUG/INFO/WARNING/ERROR)")
     return parser
@@ -92,6 +93,8 @@ def main() -> int:
         os.environ["WORKFLOW_FIELD_DRIVEN"] = "1"
     if args.excel:
         os.environ["WORKFLOW_EXCEL_PATH"] = args.excel
+    if args.approve_upload:
+        os.environ["WORKFLOW_REQUIRE_UPLOAD_APPROVAL"] = "1"
     if args.mapping_threshold is not None:
         os.environ["WORKFLOW_MAPPING_COVERAGE_THRESHOLD"] = str(args.mapping_threshold)
     config = load_config()
@@ -165,6 +168,12 @@ def main() -> int:
                 print(f"\nERROR: {exc}", file=sys.stderr)
                 print("Click inside the MPF application window and try again.", file=sys.stderr)
                 return 1
+            dashboard.set_controls(
+                on_pause=assistant.pause,
+                on_resume=assistant.resume,
+                on_stop=assistant.stop,
+                total_records=args.records,
+            )
             dashboard.start()
 
             target_info = assistant.target.info.to_dict() if assistant.target else {}

@@ -260,7 +260,7 @@ class TargetFieldVerifier(FieldVerifier):
     @staticmethod
     def _compare(actual: str, expected: str) -> tuple[bool, str]:
         a, e = normalize_for_compare(actual), normalize_for_compare(expected)
-        if is_placeholder(actual):
+        if is_placeholder(actual) and a != e:
             return False, f"target read placeholder ({actual!r})"
         if a == e:
             return True, f"target read-back matched ({actual!r})"
@@ -297,7 +297,7 @@ class ClipboardVerifier(FieldVerifier):
     @staticmethod
     def _compare(actual: str, expected: str) -> tuple[bool, str]:
         a, e = normalize_for_compare(actual), normalize_for_compare(expected)
-        if is_placeholder(actual):
+        if is_placeholder(actual) and a != e:
             return False, f"clipboard read placeholder ({actual!r})"
         if a == e:
             return True, f"clipboard matched ({actual!r})"
@@ -354,7 +354,7 @@ class VisionVerifier(FieldVerifier):
     @staticmethod
     def _compare(actual: str, expected: str) -> tuple[bool, str]:
         a, e = normalize_for_compare(normalize_ocr_text(actual)), normalize_for_compare(expected)
-        if is_placeholder(actual):
+        if is_placeholder(actual) and a != e:
             return False, f"vision read placeholder ({actual!r})"
         if a == e:
             return True, f"vision matched ({actual!r})"
@@ -391,7 +391,7 @@ class UiaValueVerifier(FieldVerifier):
             return False, f"uia read failed: {exc}"
         if not actual or not actual.strip():
             return False, "uia read empty"
-        if is_placeholder(actual):
+        if is_placeholder(actual) and normalize_for_compare(actual) != normalize_for_compare(expected):
             return False, f"uia read placeholder ({actual!r})"
         return self._compare(actual, expected)
 

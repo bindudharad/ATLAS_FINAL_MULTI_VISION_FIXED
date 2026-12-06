@@ -137,7 +137,7 @@ class OcrConfig:
 
 @dataclass(frozen=True)
 class MouseConfig:
-    """Human-like mouse behaviour."""
+    """Mouse behaviour (fast direct mode by default for high-speed data entry)."""
 
     bezier_steps: int = field(default_factory=_fi("MOUSE_BEZIER_STEPS", 35))
     speed: float = field(default_factory=_ff("MOUSE_SPEED", 0.35))
@@ -147,11 +147,12 @@ class MouseConfig:
     pause_after_click: float = field(default_factory=_ff("MOUSE_PAUSE_AFTER_CLICK", 0.10))
     jitter_px: int = field(default_factory=_fi("MOUSE_JITTER_PX", 3))
     double_click_interval: float = field(default_factory=_ff("MOUSE_DOUBLE_CLICK_INTERVAL", 0.30))
+    fast_mode: bool = field(default_factory=_fb("ATLAS_FAST_MODE", True))
 
 
 @dataclass(frozen=True)
 class TypingConfig:
-    """Human-like typing behaviour."""
+    """Typing behaviour (fast direct mode by default for high-speed data entry)."""
 
     min_delay: float = field(default_factory=_ff("TYPING_MIN_DELAY", 0.05))
     max_delay: float = field(default_factory=_ff("TYPING_MAX_DELAY", 0.25))
@@ -160,7 +161,8 @@ class TypingConfig:
     clipboard_min_length: int = field(default_factory=_fi("TYPING_CLIPBOARD_MIN_LENGTH", 25))
     simulate_typos: bool = field(default_factory=_fb("TYPING_SIMULATE_TYPOS", False))
     typo_rate: float = field(default_factory=_fclamp("TYPING_TYPO_RATE", 0.02, 0.0, 1.0))
-    dropdown_wait: float = field(default_factory=_ff("DROPDOWN_ANIMATION_WAIT", 0.35))
+    dropdown_wait: float = field(default_factory=_ff("DROPDOWN_ANIMATION_WAIT", 0.15))
+    fast_mode: bool = field(default_factory=_fb("ATLAS_FAST_MODE", True))
 
 
 @dataclass(frozen=True)
@@ -223,6 +225,14 @@ class WorkflowConfig:
     #: Record Number, App No, MBI Code, Full Name + every source field, plus
     #: status, timestamp, verification status and error/retry count.
     excel_path: str = field(default_factory=_f("WORKFLOW_EXCEL_PATH", ""))
+    #: Explicit human approval gate before clicking Upload Details (Phase 8).
+    require_upload_approval: bool = field(default_factory=_fb("WORKFLOW_REQUIRE_UPLOAD_APPROVAL", False))
+    #: Interaction architecture mode:
+    #: - ``"mouse_keyboard"`` (DEFAULT): Mouse + Keyboard control EVERYTHING
+    #:   (clicks, wheel scrolls, typing, Ctrl+V paste, Home/End/PageDown/Arrows,
+    #:   Enter/Escape). UIA is strictly read-only observation/diagnostics.
+    #: - ``"hybrid"``: Legacy opt-in allowing direct UIA write/select shortcuts.
+    input_mode: str = field(default_factory=_f("ATLAS_INPUT_MODE", "mouse_keyboard"))
 
 
 @dataclass(frozen=True)

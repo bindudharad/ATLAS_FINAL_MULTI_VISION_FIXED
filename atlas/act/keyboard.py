@@ -50,7 +50,11 @@ class HumanKeyboard:
         return self._driver
 
     def type_text(self, text: str) -> None:
-        """Type text with variable per-character delays and human pauses."""
+        """Type text — immediately in fast_mode, or with variable human delays."""
+        if getattr(self._cfg, "fast_mode", False):
+            for char in text:
+                self._press_char(char)
+            return
         for char in text:
             delay = random.uniform(self._cfg.min_delay, self._cfg.max_delay)
             self._press_char(char)
@@ -62,12 +66,39 @@ class HumanKeyboard:
 
     def press(self, key: str, presses: int = 1) -> None:
         name = KEY_NAMES.get(str(key).lower(), str(key))
+        fast = getattr(self._cfg, "fast_mode", False)
         for _ in range(presses):
             self._driver.press(name)
-            time.sleep(random.uniform(0.03, 0.09))
+            if not fast:
+                time.sleep(random.uniform(0.03, 0.09))
 
     def tab(self, times: int = 1) -> None:
         self.press("tab", times)
+
+    def shift_tab(self, times: int = 1) -> None:
+        fast = getattr(self._cfg, "fast_mode", False)
+        for _ in range(max(1, times)):
+            self._driver.hotkey("shift", "tab")
+            if not fast:
+                time.sleep(random.uniform(0.03, 0.09))
+
+    def home(self) -> None:
+        self.press("home")
+
+    def end(self) -> None:
+        self.press("end")
+
+    def page_up(self, presses: int = 1) -> None:
+        self.press("pageup", presses)
+
+    def page_down(self, presses: int = 1) -> None:
+        self.press("pagedown", presses)
+
+    def arrow(self, direction: str, presses: int = 1) -> None:
+        key = str(direction).lower()
+        if key not in {"up", "down", "left", "right"}:
+            return
+        self.press(key, presses)
 
     def enter(self) -> None:
         self.press("enter")
@@ -87,6 +118,13 @@ class HumanKeyboard:
     def paste(self) -> None:
         self._driver.hotkey("ctrl", "v")
 
+    def paste_text(self, text: str) -> None:
+        """Copy text to clipboard and paste into the focused control via Ctrl+V."""
+        from atlas.act.clipboard import ClipboardEngine
+
+        settle = 0.02 if getattr(self._cfg, "fast_mode", False) else 0.1
+        ClipboardEngine(driver=self._driver, paste_settle=settle).paste_into_focused(text)
+
     def undo(self) -> None:
         self._driver.hotkey("ctrl", "z")
 
@@ -102,9 +140,11 @@ class HumanKeyboard:
     def clear_field(self) -> None:
         """Select all and delete the current field content."""
         self.select_all()
-        time.sleep(random.uniform(0.03, 0.08))
+        if not getattr(self._cfg, "fast_mode", False):
+            time.sleep(random.uniform(0.03, 0.08))
         self.backspace()
-        time.sleep(random.uniform(0.03, 0.08))
+        if not getattr(self._cfg, "fast_mode", False):
+            time.sleep(random.uniform(0.03, 0.08))
 
     def type_with_correction(self, text: str, typo_rate: float = 0.0) -> None:
         """Type text, optionally simulating a typo that is corrected.

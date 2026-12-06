@@ -133,9 +133,17 @@ _LABEL_ALIASES: dict[str, tuple[str, ...]] = {
     "mbicode": ("memberbasicinformationcode",),
     "raicode": ("religiousastroinformationcode",),
     "phicode": ("physicalhabitsinformationcode",),
+    "faicode": ("familyinformationcode",),
     "ecicode": ("educationcareerinformationcode",),
+    "genlder": ("gender", "sex"),
+    "gender": ("genlder", "sex"),
     "mothertongue": ("mother tongue",),
-    "subcaste": ("sub caste", "sub-caste"),
+    "cast": ("caste",),
+    "caste": ("cast",),
+    "subcast": ("subcaste", "sub cast", "sub-caste"),
+    "subcaste": ("subcast", "sub cast", "sub-caste"),
+    "healthinfo": ("healthinformation",),
+    "anydisability": ("disability",),
     "employmentstatus": ("empstatus", "employment", "occupationstatus"),
     "empstatus": ("employmentstatus",),
     "annualincome": ("income", "yearlyincome"),
@@ -569,6 +577,16 @@ def _group_candidates(run: list[FieldTarget]) -> bool:
         return False
     if not all(_is_combo(t) for t in run):
         return False
+    # Never swallow distinct non-date fields (e.g. a single WinForms
+    # DateTimePicker "Date Of Birth" followed vertically by "Gender" and
+    # "Marital Status") into a 3-control date triplet!
+    if any(_clean_label(t.label) and _date_token_score(t) == 0 for t in run):
+        return False
+    # If all 3 carry bounding boxes, a real Day/Month/Year triplet sits on
+    # a single visual row rather than stacked vertically across separate rows.
+    if all(t.bbox is not None for t in run):
+        if not (_same_row(run[0], run[1], tol=18) and _same_row(run[1], run[2], tol=18)):
+            return False
     # A strong date signal (birth/date/dob label, or a declared date-picker/
     # calendar control) on ANY member marks the whole adjacent run as a date
     # group - the MPF DOB is three adjacent combos where only the first may
@@ -876,8 +894,9 @@ class ScrollCapabilityCache:
         SCROLL_METHOD_KEYBOARD,
     )
 
-    def __init__(self) -> None:
+    def __init__(self, mouse_keyboard_first: bool = False) -> None:
         self._best: dict[str, str] = {}
+        self._mouse_keyboard_first = bool(mouse_keyboard_first)
 
     @staticmethod
     def _container_id(container: Any) -> str:
@@ -893,6 +912,8 @@ class ScrollCapabilityCache:
         cid = self._container_id(container)
         if cid in self._best:
             return self._best[cid]
+        if self._mouse_keyboard_first:
+            return SCROLL_METHOD_WHEEL
         if getattr(container, "has_scroll_pattern", False):
             return SCROLL_METHOD_PATTERN
         if dom_available:
@@ -1077,7 +1098,7 @@ def _actions_for(target: Any, include_focus_click: bool) -> list[Action]:
             reason=f"focus {label}",
         ))
     etype = target.element_type
-    if etype in (ElementType.COMBOBOX, ElementType.DATE_PICKER, ElementType.CALENDAR) or target.control_type == "ComboBox":
+    if target.control_type == "ComboBox" or etype is ElementType.COMBOBOX:
         actions.append(Action(
             type=ActionType.SELECT,
             field_id=field_id,
@@ -1086,6 +1107,15 @@ def _actions_for(target: Any, include_focus_click: bool) -> list[Action]:
             options=list(target.options),
             expected=target.value,
             reason=f"select {label}",
+        ))
+    elif etype in (ElementType.DATE_PICKER, ElementType.CALENDAR):
+        actions.append(Action(
+            type=ActionType.CHOOSE_DATE,
+            field_id=field_id,
+            bbox=bbox,
+            value=target.value,
+            expected=target.value,
+            reason=f"choose date {label}",
         ))
     elif etype in (ElementType.CHECKBOX, ElementType.RADIO):
         actions.append(Action(

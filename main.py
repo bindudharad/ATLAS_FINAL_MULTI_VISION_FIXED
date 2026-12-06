@@ -68,6 +68,23 @@ def _build_parser() -> argparse.ArgumentParser:
     diag.add_argument("--title", default="MPF", help="window title to attach to (substring match)")
     diag.add_argument("--out", default="debug/mpf", help="output directory")
 
+    mpf_read = sub.add_parser(
+        "mpf-read",
+        help="read-only LEFT source panel extraction (never touches right-side form or uploads)",
+    )
+    mpf_read.add_argument("--records", type=int, default=1, help="number of records to read (default 1)")
+    mpf_read.add_argument("--title", default="MPF", help="running MPF window title substring (default MPF)")
+    mpf_read.add_argument("--mode", choices=["auto", "uia", "ocr"], default="auto", help="extraction channel mode")
+    mpf_read.add_argument("--out", default="debug/mpf_read", help="output directory for structured JSON & validation reports")
+    mpf_read.add_argument("--json", action="store_true", help="print full structured JSON output to stdout")
+    mpf_read.add_argument("--simulator", action="store_true", help="run offline against the dedicated Phase 1 source-panel simulator")
+    mpf_read.add_argument(
+        "--sim-render",
+        choices=["uia_richtext", "visual_ocr_only", "uia_labels"],
+        default="uia_richtext",
+        help="simulator rendering mode when --simulator is enabled",
+    )
+
     return parser
 
 
@@ -139,6 +156,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             # then clicks the first editable field, then autonomous entry.
             print("ATTACH MODE: click the MPF application window to attach ...")
             assistant.attach_desktop_by_click()
+        dashboard.set_controls(
+            on_pause=assistant.pause,
+            on_resume=assistant.resume,
+            on_stop=assistant.stop,
+            total_records=args.max_records,
+        )
         dashboard.start(target_rect_provider=lambda: _target_client_rect(assistant))
         print(f"attached: {assistant.target.info.to_dict()}")
         if mode in {"auto", "web"} and isinstance(assistant.target, WebTarget):
@@ -249,6 +272,92 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_mpf_read(args: argparse.Namespace) -> int:
+    """Read-only LEFT source panel extraction (never touches right-side form or uploads)."""
+    import time
+    from pathlib import Path
+
+    from atlas.understanding.mpf_source_reader import MpfSourceReader
+    from atlas.vision.capture import WindowGeometry
+
+    _setup(args)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target_records = max(1, int(args.records))
+    results_payload: list[dict] = []
+
+    if args.simulator:
+        from tools.mpf_simulator.source_panel import SourcePanelSimulator, generate_phase1_dataset
+
+        cases = generate_phase1_dataset(count=target_records, seed=2026)
+        with SourcePanelSimulator(cases, render_mode=args.sim_render) as sim:
+            with MpfSourceReader() as reader:
+                for idx in range(target_records):
+                    if idx > 0:
+                        sim.load_record(idx)
+                    res = reader.read_window(sim.hwnd, mode=args.mode, force=True, title=sim.title)
+                    rec_path = out_dir / f"record_{idx + 1}.json"
+                    val_path = out_dir / f"validation_{idx + 1}.json"
+                    rec_path.write_text(json.dumps(res.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+                    val_path.write_text(
+                        json.dumps(res.validation.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                    results_payload.append(res.to_dict())
+                    if not args.json:
+                        v = res.validation
+                        print(
+                            f"[mpf-read {idx + 1}/{target_records}] app_no={res.record_key or '?'} "
+                            f"valid={v.valid} completeness={v.completeness_pct:.1f}% "
+                            f"extracted={v.extracted_count}/{v.total_schema_fields} "
+                            f"time={res.timings.total_s * 1000:.1f}ms "
+                            f"scrolls={res.timings.scroll_operations} ocr={res.timings.ocr_calls}"
+                        )
+    else:
+        t_att = time.perf_counter()
+        best = WindowGeometry.best_window_by_title(args.title)
+        attach_s = time.perf_counter() - t_att
+        if best is None or not best.get("handle"):
+            print(
+                f"error: no running window matching {args.title!r} found.\n"
+                f"Open MPF Form Filling Software (7.3) or run with --simulator for offline testing:\n"
+                f"  python main.py mpf-read --simulator --records {target_records}",
+                file=sys.stderr,
+            )
+            return 1
+        hwnd = int(best["handle"])
+        win_title = str(best.get("title", ""))
+        with MpfSourceReader() as reader:
+            seen_keys: set[str] = set()
+            for idx in range(target_records):
+                res = reader.read_window(hwnd, mode=args.mode, force=True, title=win_title)
+                res.timings.attach_s = attach_s if idx == 0 else 0.0
+                rec_path = out_dir / f"record_{idx + 1}.json"
+                val_path = out_dir / f"validation_{idx + 1}.json"
+                rec_path.write_text(json.dumps(res.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+                val_path.write_text(
+                    json.dumps(res.validation.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+                results_payload.append(res.to_dict())
+                if res.record_key:
+                    seen_keys.add(res.record_key)
+                if not args.json:
+                    v = res.validation
+                    print(
+                        f"[mpf-read {idx + 1}/{target_records}] app_no={res.record_key or '?'} "
+                        f"valid={v.valid} completeness={v.completeness_pct:.1f}% "
+                        f"extracted={v.extracted_count}/{v.total_schema_fields} "
+                        f"time={res.timings.total_s * 1000:.1f}ms "
+                        f"scrolls={res.timings.scroll_operations} ocr={res.timings.ocr_calls}"
+                    )
+
+    if args.json:
+        print(json.dumps(results_payload[0] if len(results_payload) == 1 else results_payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"read-only extraction complete -> {out_dir}")
+    all_valid = all(r["validation"]["valid"] for r in results_payload)
+    return 0 if all_valid else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     handlers = {
@@ -257,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         "doctor": cmd_doctor,
         "version": cmd_version,
         "diagnose": cmd_diagnose,
+        "mpf-read": cmd_mpf_read,
     }
     handler = handlers.get(args.command)
     if handler is None:

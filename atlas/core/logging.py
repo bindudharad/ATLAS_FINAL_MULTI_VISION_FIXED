@@ -127,8 +127,22 @@ def log_screenshot(path: Path, context: str) -> None:
 
 
 def sanitize_secrets(text: str) -> str:
-    """Best-effort removal of secret values from free text (log hygiene)."""
-    return text
+    """Redact API keys, tokens, and common personal identifiers from log text."""
+    import re
+
+    if not text:
+        return text
+    redacted = str(text)
+    # Bearer tokens & API keys (e.g. sk-..., key=..., token=...)
+    redacted = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}", r"\1[REDACTED]", redacted)
+    redacted = re.sub(r"\bsk-[A-Za-z0-9_\-]{10,}\b", "[REDACTED_KEY]", redacted)
+    redacted = re.sub(r"(?i)((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s,;\"']+", r"\1[REDACTED]", redacted)
+    # Email addresses
+    redacted = re.sub(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b", "[REDACTED_EMAIL]", redacted)
+    # PAN (ABCDE1234F) and 12-digit Aadhaar-like IDs
+    redacted = re.sub(r"\b[A-Z]{5}\d{4}[A-Z]\b", "[REDACTED_PAN]", redacted)
+    redacted = re.sub(r"\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b", "[REDACTED_ID]", redacted)
+    return redacted
 
 
 def bind_context(**kwargs: Any) -> Any:

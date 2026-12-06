@@ -43,8 +43,20 @@ DEFAULT_ALIASES: dict[str, str] = {
     "d.o.b.": "date of birth",
     # gender
     "sex": "gender",
+    "genlder": "gender",
     "applicant gender": "gender",
     "gender": "gender",
+    # MPF section codes (kept strictly distinct so fuzzy matching never swaps them)
+    "mbi": "mbi code",
+    "mbi code": "mbi code",
+    "rai": "rai code",
+    "rai code": "rai code",
+    "phi": "phi code",
+    "phi code": "phi code",
+    "fai": "fai code",
+    "fai code": "fai code",
+    "eci": "eci code",
+    "eci code": "eci code",
     # contact
     "mobile": "mobile number",
     "mobile no": "mobile number",
@@ -96,7 +108,31 @@ DEFAULT_ALIASES: dict[str, str] = {
     "passport number": "passport number",
     # demographics
     "religion": "religion",
+    "cast": "caste",
     "caste": "caste",
+    "subcast": "sub caste",
+    "sub cast": "sub caste",
+    "sub caste": "sub caste",
+    "subcaste": "sub caste",
+    "nakshatra": "nakshatra",
+    "rashi": "rashi",
+    "pada": "pada",
+    "health info": "health info",
+    "health information": "health info",
+    "any disability": "any disability",
+    "disability": "any disability",
+    "diet": "diet",
+    "height": "height",
+    "weight": "weight",
+    "house type": "house type",
+    "father status": "father status",
+    "mother status": "mother status",
+    "sister": "sister",
+    "brother": "brother",
+    "children boy": "children boy",
+    "children girl": "children girl",
+    "emp status": "emp status",
+    "employment status": "emp status",
     "category": "category",
     "marital status": "marital status",
     "blood group": "blood group",
@@ -225,12 +261,24 @@ class MappingResult:
         total = len(self.mappings) + len(self.unmapped_source)
         return len(self.mappings) / total if total else 0.0
 
+    @property
+    def ambiguous(self) -> list[tuple[str, str, str]]:
+        """Blocked pairings caused by ambiguity (require human review)."""
+        return [b for b in self.blocked if "ambiguous" in (b[2] or "")]
+
+    @property
+    def needs_review(self) -> bool:
+        """True when ambiguous pairings occurred that must not be guessed."""
+        return bool(self.ambiguous)
+
     def to_dict(self) -> dict:
         return {
             "mappings": [m.to_dict() for m in self.mappings],
             "unmapped_source": list(self.unmapped_source),
             "unmatched_fields": [f.to_dict() for f in self.unmatched_fields],
             "blocked": [list(b) for b in self.blocked],
+            "ambiguous": [list(b) for b in self.ambiguous],
+            "needs_review": self.needs_review,
             "score": self.score,
             "coverage": self.coverage,
         }

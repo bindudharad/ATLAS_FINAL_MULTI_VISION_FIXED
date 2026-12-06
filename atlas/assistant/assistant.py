@@ -20,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from atlas.act.clipboard import ClipboardEngine
-from atlas.act.controls import ControlEngine, ControlInterface
+from atlas.act.controls import ControlEngine, ControlInterface, VisualDropdownNavigator
 from atlas.act.executor import ActionExecutor
 from atlas.act.hotkeys import HotkeyManager
 from atlas.act.keyboard import HumanKeyboard
@@ -156,6 +156,22 @@ class Assistant:
 
     # -- attach --------------------------------------------------------------
 
+    def _bind_target_hwnd(self, handle: int | None) -> None:
+        """Bind/unbind target window HWND on unified input driver and screen grabber."""
+        try:
+            self._driver.set_target_hwnd(handle)
+        except Exception:
+            pass
+        try:
+            if hasattr(self._grabber, "set_target_hwnd"):
+                self._grabber.set_target_hwnd(handle)
+        except Exception:
+            pass
+
+    def _mouse_keyboard_first_enabled(self) -> bool:
+        mode = getattr(self._config.workflow, "input_mode", "mouse_keyboard") or "mouse_keyboard"
+        return str(mode).strip().lower() != "hybrid"
+
     def attach_desktop(self, title: str | None = None) -> TargetAdapter:
         """Attach to a desktop window (foreground or matching ``title``)."""
         if self._target is not None:
@@ -165,6 +181,7 @@ class Assistant:
         target = DesktopTarget(source, WindowAttacher(capture))
         target.attach(title)
         self._target = target
+        self._bind_target_hwnd(target.info.handle if target.info else None)
         self._attach_sandbox()
         self._build_executor(target)
         self._bus.publish(EventType.WINDOW_ATTACHED, target.info.to_dict() if target.info else {})
@@ -186,6 +203,7 @@ class Assistant:
         target = DesktopTarget(source, WindowAttacher(capture))
         target.attach_by_click(timeout)
         self._target = target
+        self._bind_target_hwnd(target.info.handle if target.info else None)
         self._attach_sandbox()
         self._build_executor(target)
         self._bus.publish(EventType.WINDOW_ATTACHED, target.info.to_dict() if target.info else {})
@@ -276,6 +294,7 @@ class Assistant:
         target = DesktopTarget(source, WindowAttacher(capture))
         target.attach_by_handle(handle)
         self._target = target
+        self._bind_target_hwnd(handle)
         self._attach_sandbox()
         self._build_executor(target)
         self._bus.publish(EventType.WINDOW_ATTACHED, target.info.to_dict() if target.info else {})
@@ -386,6 +405,7 @@ class Assistant:
         return session
 
     def detach(self) -> None:
+        self._bind_target_hwnd(None)
         if self._target is not None:
             try:
                 self._target.detach()
@@ -511,14 +531,24 @@ class Assistant:
                 return None
             if not containers:
                 return None
+            mk_first = self._mouse_keyboard_first_enabled()
+
+            def _drag(x1: int, y1: int, x2: int, y2: int) -> bool:
+                try:
+                    self._mouse.drag(x1, y1, x2, y2)
+                    return True
+                except Exception:
+                    return self._desktop_drag(x1, y1, x2, y2)
+
             scroller = PanelScroller(
                 backend=backend,
                 mouse=getattr(self._executor, "_mouse", None),
                 keyboard=getattr(self._executor, "_keyboard", None),
                 handle=handle,
-                drag=self._desktop_drag,
+                drag=_drag,
                 dom=self._dom_scroller,
                 override=self._plugins.scroll_override,
+                mouse_keyboard_first=mk_first,
             )
             return ScrollSession(containers=containers, scroller=scroller)
 
@@ -668,11 +698,67 @@ class Assistant:
             mapping_coverage_threshold=self._config.workflow.mapping_coverage_threshold,
             mapping_recovery_max_attempts=self._config.workflow.mapping_recovery_max_attempts,
             excel_path=self._config.workflow.excel_path,
+            require_upload_approval=self._config.workflow.require_upload_approval,
+            dialog_button_clicker=self._click_mpf_dialog_button,
             **kwargs,  # type: ignore[arg-type]
         )
         if self._executor is not None:
             self._executor.set_reobserve(loop.reobserve_scene)
         return loop
+
+    def _click_mpf_dialog_button(self, labels: tuple[str, ...]) -> bool:
+        """Locate and click a matching button on the attached window or active modal dialog."""
+        info = self._target.info if self._target is not None else None
+        if info is None or info.handle is None:
+            return False
+        backend = UiaBackend.instance()
+        if not backend.available:
+            return False
+        wanted = {lbl.strip().lower() for lbl in labels if lbl.strip()}
+        if not wanted:
+            return False
+        handles = [info.handle]
+        try:
+            import win32gui
+
+            fg = win32gui.GetForegroundWindow()
+            if fg and fg not in handles:
+                handles.insert(0, fg)
+        except Exception:
+            pass
+        mk_first = self._mouse_keyboard_first_enabled()
+        for hwnd in handles:
+            try:
+                if mk_first:
+                    # Mouse+Keyboard-First: read-only button rect lookup + real mouse click.
+                    btn_rect = backend.find_button_rect(hwnd, labels)
+                    if btn_rect is not None:
+                        self._mouse.click(*btn_rect.center)
+                        logger.info("mouse-clicked modal button {} at {} (hwnd={})", labels, btn_rect.center, hwnd)
+                        return True
+                    continue
+                if backend.invoke_button(hwnd, labels):
+                    logger.info("invoked modal button {} (hwnd={})", labels, hwnd)
+                    return True
+                # Skip slow UIA descendants fallback on native WinForms windows
+                # where Win32 EnumChildWindows already checked all buttons in < 2 ms.
+                try:
+                    import win32gui
+
+                    if "windowsforms" in (win32gui.GetClassName(int(hwnd)) or "").lower():
+                        continue
+                except Exception:
+                    pass
+                buttons = backend.buttons(hwnd)
+                for btn in buttons:
+                    name = (btn.name or "").strip().lower()
+                    if name in wanted and btn.rect is not None:
+                        self._mouse.click(*btn.rect.center)
+                        logger.info("clicked modal button {!r} (hwnd={})", btn.name, hwnd)
+                        return True
+            except Exception as exc:
+                logger.debug("modal button lookup failed (hwnd={}): {}", hwnd, exc)
+        return False
 
     def _publish_state(self, state: AgentState) -> None:
         self._bus.publish(EventType.STATE_CHANGED, {"state": state.value})
@@ -1042,6 +1128,48 @@ class Assistant:
                 return None
 
 
+        def _read_value(bbox: BBox) -> str | None:
+            info = self._target.info if self._target is not None else None
+            if info is None or info.handle is None or not backend.available:
+                return None
+            try:
+                return backend.control_text(info.handle, bbox)
+            except Exception:
+                return None
+
+        def _invoke_button(bbox: BBox) -> bool:
+            info = self._target.info if self._target is not None else None
+            if info is None or info.handle is None or not backend.available:
+                return False
+            try:
+                return backend.invoke_button_at(info.handle, bbox)
+            except Exception:
+                return False
+
+        def _grab_frame(region: BBox):
+            try:
+                return self._grabber.grab_rect(region.left, region.top, region.width, region.height)
+            except Exception:
+                return None
+
+        def _popup_rect(bbox: BBox) -> BBox | None:
+            info = self._target.info if self._target is not None else None
+            if info is None or info.handle is None or not backend.available:
+                return None
+            try:
+                return backend.open_combo_popup_rect(info.handle, bbox)
+            except Exception:
+                return None
+
+        visual_nav = VisualDropdownNavigator(
+            ocr_reader=self._read_region_ocr,
+            mouse=self._mouse,
+            keyboard=self._keyboard,
+            frame_grabber=_grab_frame,
+            popup_rect_provider=_popup_rect,
+            value_reader=_read_value,
+        )
+
         return ControlEngine(
             mouse=self._mouse,
             keyboard=self._keyboard,
@@ -1049,9 +1177,14 @@ class Assistant:
             clipboard_use_long=self._config.typing.use_clipboard_for_long,
             clipboard_min_length=self._config.typing.clipboard_min_length,
             value_setter=_set_value,
+            value_reader=_read_value,
             option_setter=_select_option,
             option_locator=_locate_option,
             selection_closer=_close_selection_panel,
+            visual_option_selector=visual_nav.open_and_select,
+            button_invoker=_invoke_button,
+            popup_rect_provider=_popup_rect,
+            mouse_keyboard_first=self._mouse_keyboard_first_enabled(),
         )
 
     def _desktop_verifier(self) -> CompositeVerifier:

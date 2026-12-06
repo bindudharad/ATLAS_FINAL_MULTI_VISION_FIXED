@@ -85,17 +85,98 @@ _STATE_LABELS = {
 
 
 class Dashboard:
-    """Live state window driven by event-bus events."""
+    """Live state window driven by event-bus events with START/PAUSE/RESUME/STOP controls."""
 
-    def __init__(self, enabled: bool = True, title: str = "ATLAS AI - MPF Data Entry") -> None:
+    def __init__(
+        self,
+        enabled: bool = True,
+        title: str = "ATLAS AI - MPF Data Entry",
+        on_start: Callable[[], None] | None = None,
+        on_pause: Callable[[], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
+        on_stop: Callable[[], None] | None = None,
+        total_records: int = 0,
+    ) -> None:
         self._enabled = enabled
         self._title = title
+        self._on_start = on_start
+        self._on_pause = on_pause
+        self._on_resume = on_resume
+        self._on_stop = on_stop
+        self._total_records = max(0, int(total_records))
         self._queue: queue.Queue[Event] = queue.Queue(maxsize=2000)
         self._root: Any = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._unsub: Any = None
         self._target_rect_provider: Callable[[], tuple[int, int, int, int] | None] | None = None
+        # Structured telemetry state (always maintained, even headless for testing)
+        self._state_text = "idle"
+        self._source_status = "waiting"
+        self._mapping_confidence = "-"
+        self._text_status = "idle"
+        self._dropdown_status = "idle"
+        self._scroll_status = "idle"
+        self._verified_count = 0
+        self._failed_fields_count = 0
+        self._completed = 0
+        self._failed = 0
+        self._error_history: list[str] = []
+
+    def set_controls(
+        self,
+        *,
+        on_start: Callable[[], None] | None = None,
+        on_pause: Callable[[], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
+        on_stop: Callable[[], None] | None = None,
+        total_records: int | None = None,
+    ) -> None:
+        """Bind or update interactive control callbacks after construction."""
+        if on_start is not None:
+            self._on_start = on_start
+        if on_pause is not None:
+            self._on_pause = on_pause
+        if on_resume is not None:
+            self._on_resume = on_resume
+        if on_stop is not None:
+            self._on_stop = on_stop
+        if total_records is not None:
+            self._total_records = max(0, int(total_records))
+
+    def snapshot(self) -> dict[str, Any]:
+        """Thread-safe telemetry snapshot of the dashboard's current view."""
+        remaining = max(0, self._total_records - (self._completed + self._failed)) if self._total_records else None
+        return {
+            "state": self._state_text,
+            "source_status": self._source_status,
+            "mapping_confidence": self._mapping_confidence,
+            "text_status": self._text_status,
+            "dropdown_status": self._dropdown_status,
+            "scroll_status": self._scroll_status,
+            "verified_fields": self._verified_count,
+            "failed_fields": self._failed_fields_count,
+            "completed_records": self._completed,
+            "failed_records": self._failed,
+            "remaining_records": remaining,
+            "error_history": list(self._error_history),
+        }
+
+    def trigger_start(self) -> None:
+        if self._on_start is not None:
+            self._on_start()
+
+    def trigger_pause(self) -> None:
+        if self._on_pause is not None:
+            self._on_pause()
+
+    def trigger_resume(self) -> None:
+        if self._on_resume is not None:
+            self._on_resume()
+
+    def trigger_stop(self) -> None:
+        if self._on_stop is not None:
+            self._on_stop()
 
     @property
     def enabled(self) -> bool:
@@ -246,6 +327,30 @@ class Dashboard:
         self.elapsed_var = tk.StringVar(value="elapsed: 0.0s")
         tk.Label(root, textvariable=self.elapsed_var, fg="#d2a8ff", bg=bg, font=("Consolas", 10), anchor="w").pack(fill="x", padx=10)
 
+        self.subsystems_var = tk.StringVar(value="source: waiting | text: idle | dropdown: idle | scroll: idle")
+        tk.Label(root, textvariable=self.subsystems_var, fg=fg, bg=bg, font=("Consolas", 8), anchor="w").pack(fill="x", padx=10)
+
+        # Interactive START / PAUSE / RESUME / STOP operator bar
+        btn_row = tk.Frame(root, bg=bg)
+        btn_row.pack(fill="x", padx=10, pady=(4, 2))
+        for text, cmd, color in (
+            ("START", self.trigger_start, "#238636"),
+            ("PAUSE", self.trigger_pause, "#9e6a03"),
+            ("RESUME", self.trigger_resume, "#1f6feb"),
+            ("STOP", self.trigger_stop, "#da3633"),
+        ):
+            tk.Button(
+                btn_row,
+                text=text,
+                command=cmd,
+                bg=color,
+                fg="#ffffff",
+                font=("Consolas", 9, "bold"),
+                relief="flat",
+                padx=8,
+                pady=2,
+            ).pack(side="left", padx=(0, 6))
+
         sep = tk.Frame(root, bg="#21262d", height=1)
         sep.pack(fill="x", padx=10, pady=6)
 
@@ -292,11 +397,29 @@ class Dashboard:
         except Exception:
             pass
 
+    def _set_var(self, attr: str, value: str) -> None:
+        var = getattr(self, attr, None)
+        if var is not None:
+            try:
+                var.set(value)
+            except Exception:
+                pass
+
+    def _refresh_subsystems(self) -> None:
+        self._set_var(
+            "subsystems_var",
+            f"source: {self._source_status} | text: {self._text_status} | "
+            f"dropdown: {self._dropdown_status} | scroll: {self._scroll_status}",
+        )
+
     def _handle(self, event: Event) -> None:
         if event.type == EventType.AGENT_STARTED:
             self._started = event.data.get("started") or __import__("time").time()
             self._completed = 0
             self._failed = 0
+            self._verified_count = 0
+            self._failed_fields_count = 0
+            self._error_history.clear()
             self._refresh_progress()
         elif event.type == EventType.WINDOW_ATTACHED:
             data = event.data or {}
@@ -304,74 +427,98 @@ class Dashboard:
             pid = data.get("process_id", "?")
             exe = (data.get("executable") or data.get("exe_path") or "?")
             exe_name = exe.split("\\")[-1] if isinstance(exe, str) else "?"
-            self.process_var.set(f"process: {exe_name} (pid={pid})  {title}")
+            self._set_var("process_var", f"process: {exe_name} (pid={pid})  {title}")
         elif event.type == EventType.STATE_CHANGED:
             state = event.data.get("state", "")
             detail = event.data.get("detail")
             label = _STATE_LABELS.get(state, state)
-            # The status line shows the CURRENT operation: the detail (e.g.
-            # "SCROLLING LEFT PANEL (UIA)", "SCROLL VERIFY") wins over the base
-            # label so the operator never sees a stale "READING" while the
-            # agent is scrolling / writing / selecting.
-            self.state_var.set(f"state: {detail or label}")
+            self._state_text = str(detail or label)
+            if state == "scrolling":
+                self._scroll_status = str(detail or "scrolling")
+                self._refresh_subsystems()
+            self._set_var("state_var", f"state: {self._state_text}")
+        elif event.type == EventType.SOURCE_READ:
+            pairs = (event.data or {}).get("pairs") or {}
+            self._source_status = f"{len(pairs)} fields"
+            self._refresh_subsystems()
         elif event.type == EventType.FIELD_DISCOVERED:
             count = (event.data or {}).get("count", 0)
-            self.controls_var.set(f"controls: {count} editable")
+            self._set_var("controls_var", f"controls: {count} editable")
         elif event.type == EventType.MAPPING:
             data = event.data or {}
             mappings = data.get("mappings") or []
             blocked = data.get("blocked") or []
             unmapped = data.get("unmapped_source") or []
+            score = data.get("score")
+            if score is not None:
+                self._mapping_confidence = f"{float(score):.0%}"
             low_conf = [m for m in mappings if (m.get("confidence") or 1.0) < 0.85]
             detail = f"mapped: {len(mappings)} fields"
+            if score is not None:
+                detail += f"  conf: {float(score):.0%}"
             if blocked:
                 detail += f"  blocked: {len(blocked)}"
             if unmapped:
                 detail += f"  unmapped: {len(unmapped)}"
             if low_conf:
                 detail += f"  low-conf: {len(low_conf)}"
-            self.mapped_var.set(detail)
+            self._set_var("mapped_var", detail)
             if blocked:
                 self._log(f"mapping blocked: {blocked}")
         elif event.type == EventType.RECORD_STARTED:
             index = event.data.get("index", "?")
             key = (event.data.get("record") or {}).get("record_key", "")
-            self.record_var.set(f"record {index}  key={key or '?'}")
-            self.field_var.set("field: -")
-            self.verify_var.set("verify: -")
+            self._verified_count = 0
+            self._failed_fields_count = 0
+            self._set_var("record_var", f"record {index}  key={key or '?'}")
+            self._set_var("field_var", "field: -")
+            self._set_var("verify_var", "verify: -")
         elif event.type == EventType.ACTION_STARTED:
             a = event.data
-            action_type = a.get("type", "")
+            action_type = str(a.get("type", ""))
             reason = a.get("reason", "")
             confidence = a.get("confidence", 1.0)
-            self.field_var.set(f"field: [{action_type}] {reason}")
-            self.confidence_var.set(f"confidence: {confidence:.0%}")
+            if action_type.lower() in {"type", "paste"}:
+                self._text_status = str(reason or "typing")
+            elif action_type.lower() == "select":
+                self._dropdown_status = str(reason or "selecting")
+            elif action_type.lower() == "scroll":
+                self._scroll_status = str(reason or "scrolling")
+            self._refresh_subsystems()
+            self._set_var("field_var", f"field: [{action_type}] {reason}")
+            self._set_var("confidence_var", f"confidence: {confidence:.0%}")
         elif event.type == EventType.VERIFICATION:
             data = event.data
             ok = data.get("ok")
+            status = data.get("status") or ("MATCH" if ok else "MISMATCH")
+            if ok:
+                self._verified_count += 1
+            elif status == "MISMATCH":
+                self._failed_fields_count += 1
             expected = data.get("expected") or ""
             observed = data.get("observed") or ""
             attempt = data.get("attempt", 0)
-            marker = "OK " if ok else "RETRY"
-            self.expected_var.set(f"expected: {expected!r}")
-            self.observed_var.set(f"observed: {observed!r}")
-            self.verify_var.set(
-                f"verify: {marker}  attempt {attempt}"
+            marker = "OK " if ok else status
+            self._set_var("expected_var", f"expected: {expected!r}")
+            self._set_var("observed_var", f"observed: {observed!r}")
+            self._set_var(
+                "verify_var",
+                f"verify: {marker}  attempt {attempt} (ok={self._verified_count} err={self._failed_fields_count})",
             )
         elif event.type == EventType.SCREEN_STATE:
             data = event.data
             completed = data.get("completed_fields") or []
             missing = data.get("missing_fields") or []
-            self.completed_var.set(", ".join(completed) if completed else "-")
+            self._set_var("completed_var", ", ".join(completed) if completed else "-")
             missing_text = ", ".join(m.get("field", "") for m in missing) if missing else "none"
-            self.missing_var.set(missing_text)
+            self._set_var("missing_var", missing_text)
         elif event.type == EventType.UPLOADING:
-            self.upload_var.set("upload: clicking Upload Details ...")
+            self._set_var("upload_var", "upload: clicking Upload Details ...")
         elif event.type == EventType.UPLOAD_COMPLETED:
-            self.upload_var.set("upload: completed")
+            self._set_var("upload_var", "upload: completed")
             self._log("upload completed")
         elif event.type == EventType.NEXT_RECORD_WAITING:
-            self.upload_var.set("upload: waiting for next record ...")
+            self._set_var("upload_var", "upload: waiting for next record ...")
         elif event.type == EventType.RECORD_COMPLETED:
             self._completed = getattr(self, "_completed", 0) + 1
             self._refresh_progress()
@@ -389,9 +536,9 @@ class Dashboard:
             self._failed = getattr(self, "_failed", 0) + 1
             self._refresh_progress()
             data = event.data
-            detail = f"record FAILED (index {data.get('index', '?')})"
-            if data.get("message"):
-                detail += f"  {data['message']}"
+            msg = data.get("message") or "unknown"
+            self._error_history = (self._error_history + [f"record {data.get('index', '?')}: {msg}"])[-20:]
+            detail = f"record FAILED (index {data.get('index', '?')})  {msg}"
             self._log(detail)
         elif event.type == EventType.NO_RECORD:
             self._log(f"no record detected: {event.data.get('reason', '')}")
@@ -400,12 +547,15 @@ class Dashboard:
         elif event.type == EventType.LOG:
             self._log(str(event.data.get("message", "")))
         elif event.type == EventType.ERROR:
-            self._log(f"ERROR: {event.data.get('message', '')}")
+            err_msg = str(event.data.get("message", ""))
+            self._error_history = (self._error_history + [err_msg])[-20:]
+            self._log(f"ERROR: {err_msg}")
 
     def _refresh_progress(self) -> None:
         done = getattr(self, "_completed", 0)
         failed = getattr(self, "_failed", 0)
-        self.progress_var.set(f"progress: {done} records / {failed} failed")
+        rem = f" / {max(0, self._total_records - done - failed)} remaining" if self._total_records else ""
+        self._set_var("progress_var", f"progress: {done} done / {failed} failed{rem}")
 
     def _refresh_elapsed(self) -> None:
         import time

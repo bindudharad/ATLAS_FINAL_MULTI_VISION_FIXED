@@ -289,12 +289,16 @@ class AgentLoop:
         mapping_coverage_threshold: float = 0.95,
         mapping_recovery_max_attempts: int = 2,
         excel_path: str = "",
+        require_upload_approval: bool = False,
+        upload_approval_callback: Callable[[dict], bool] | None = None,
+        dialog_button_clicker: Callable[[tuple[str, ...]], bool] | None = None,
     ) -> None:
         self._target = target
         self._source_reader = source_reader
         self._mapper = mapper
         self._planner = planner
         self._executor = executor
+        self._sandbox = getattr(executor, "_sandbox", None)
         self._memory = memory
         self._verify_after_action = verify_after_action
         self._max_records = max_records
@@ -336,6 +340,13 @@ class AgentLoop:
         self._mapping_recovery_max_attempts = max(1, int(mapping_recovery_max_attempts))
         #: Optional Excel workbook for per-record results (see _append_excel_row).
         self._excel_path = (excel_path or "").strip()
+        #: Explicit human approval gate before uploading a completed record.
+        self._require_upload_approval = bool(require_upload_approval)
+        self._upload_approval_callback = upload_approval_callback
+        #: Optional helper to click native modal buttons (e.g. "Yes" on
+        #: Upload Member Profile Confirmation, or "Load Another Form").
+        self._dialog_button_clicker = dialog_button_clicker
+        self.last_validation_report: dict | None = None
         #: Consecutive scroll-method failures per panel (LEFT/RIGHT). When a
         #: panel's structured scroll (pattern/wheel/drag/keyboard/override)
         #: fails this many cycles IN A ROW, `_scroll_one_container` forces a
@@ -997,13 +1008,22 @@ class AgentLoop:
 
             submit_ok: bool | None = None
             blockers = queue.blockers()
+            validation_report = self._build_validation_report(queue, record, index)
+            self.last_validation_report = validation_report
+            self._write_debug(f"validation_report_{index}.json", validation_report)
             if not blockers and queue.failed == 0 and self._field_map is not None:
-                perf.start("submit")
-                submit = self._submit_field_driven(record, index)
-                perf.stop("submit")
-                if submit is not None:
-                    results.append(submit)
-                    submit_ok = submit.ok
+                approved = self._request_upload_approval(validation_report)
+                validation_report["approved"] = approved
+                if not approved:
+                    logger.info("record {}: upload paused/declined by human approval gate", index)
+                    submit_ok = False
+                else:
+                    perf.start("submit")
+                    submit = self._submit_field_driven(record, index)
+                    perf.stop("submit")
+                    if submit is not None:
+                        results.append(submit)
+                        submit_ok = submit.ok
             elif blockers:
                 logger.warning(
                     "record {}: submit BLOCKED - {} source-backed field(s) not safely filled",
@@ -1147,7 +1167,8 @@ class AgentLoop:
         client_rect = self._client_rect()
         guard = ProgressGuard(timeout=self._field_timeout)
         navigator = TargetNavigator(self._scroll_min_pixels, self._scroll_max_pixels)
-        cache = ScrollCapabilityCache()
+        mk_first = bool(getattr(getattr(self._executor, "_controls", None), "_mouse_keyboard_first", False))
+        cache = ScrollCapabilityCache(mouse_keyboard_first=mk_first)
         session = self._field_scroll_session()
         viewport = self._field_fill_viewport(session, client_rect)
         scrolled: dict[str, int] = {}
@@ -1167,6 +1188,20 @@ class AgentLoop:
                 self._record_timing(timings, target, FieldStatus.NO_SOURCE, 0.0)
                 continue
             if navigator.fillable(target, viewport):
+                # Read-only pre-filled fields (e.g. MPF v7.3 App No) are disabled
+                # but already hold the exact expected value: mark ALREADY_CORRECT
+                # instead of waiting 5s for a read-only box to become enabled.
+                if (
+                    not target.enabled
+                    and getattr(target, "current_value", None) is not None
+                    and str(target.current_value).strip().lower() == str(target.value or "").strip().lower()
+                    and str(target.value or "").strip()
+                ):
+                    queue.mark_status(target, FieldStatus.ALREADY_CORRECT, "read-only pre-filled value matched")
+                    done_now = queue.done + queue.failed
+                    logger.info("[{:>2}/{}] {:<24} OK 0.0s [ALREADY_CORRECT/READONLY]", done_now, total, label[:24])
+                    self._record_timing(timings, target, FieldStatus.ALREADY_CORRECT, 0.0)
+                    continue
                 if self._wait_target_enabled(queue, target, guard, navigator, viewport):
                     t0 = time.time()
                     self._bus.publish(
@@ -1233,14 +1268,26 @@ class AgentLoop:
 
     @staticmethod
     def _record_timing(timings: list[dict] | None, target: Any, status: FieldStatus, elapsed: float) -> None:
-        """Append one per-field timing row to the report collector."""
+        """Append one per-field timing row with widget kind & section metadata."""
         if timings is None:
             return
+        label = target.label or target.stable_id
+        lower_lbl = label.lower()
+        ctype = (getattr(target, "control_type", "") or "").lower()
+        etype = getattr(target, "element_type", None)
+        if isinstance(target, DateGroupTarget) or "birth" in lower_lbl or lower_lbl == "dob" or etype in (ElementType.DATE_PICKER, ElementType.CALENDAR):
+            kind = "dob"
+        elif ctype == "combobox" or etype is ElementType.COMBOBOX:
+            kind = "dropdown"
+        else:
+            kind = "text"
         timings.append({
             "stable_id": target.stable_id,
-            "label": target.label or target.stable_id,
+            "label": label,
+            "kind": kind,
+            "section": getattr(target, "section", "") or "",
             "status": status.value,
-            "elapsed": round(elapsed, 3),
+            "elapsed": round(elapsed, 4),
         })
 
     @staticmethod
@@ -1361,11 +1408,20 @@ class AgentLoop:
         handle = getattr(info, "handle", None)
         method = cache.method_for(container, dom_available=dom_available)
 
+        zero_progress_stalls = 0
         for _ in range(self._field_scroll_attempts):
             if guard.expired:
                 break
-            fn = make_scroll_fn(session, method, handle=handle, backend=backend)
-            moved = bool(fn(container, amount)) if fn is not None else False
+            if (
+                scroller is not None
+                and viewport is not None
+                and getattr(target, "bbox", None) is not None
+                and target.bbox.bottom <= viewport[1]
+            ):
+                moved = bool(scroller._focus_wheel(container, amount, direction="up"))
+            else:
+                fn = make_scroll_fn(session, method, handle=handle, backend=backend)
+                moved = bool(fn(container, amount)) if fn is not None else False
             if not moved:
                 outcome = None
                 if scroller is not None:
@@ -1382,6 +1438,16 @@ class AgentLoop:
                     backend.container_state(container, handle)
                 except Exception:
                     pass
+            # Invalidate cached UIA element references & control focus after layout shift.
+            if moved:
+                try:
+                    if backend is not None and hasattr(backend, "invalidate_control_cache"):
+                        backend.invalidate_control_cache()
+                    controls = getattr(self._executor, "_controls", None)
+                    if controls is not None and hasattr(controls, "invalidate_focus"):
+                        controls.invalidate_focus()
+                except Exception:
+                    pass
             time.sleep(random.uniform(*self._scroll_settle))
             self._refresh_field_map_once()
             if self._field_map is not None:
@@ -1389,6 +1455,14 @@ class AgentLoop:
                 queue.merge_fields(self._field_map.right_fields)
             if navigator.fillable(target, viewport) or before.moved(container, target):
                 return True
+            # Bottom / stall protection: stop early when container reached max or stalled.
+            if getattr(container, "at_max", False):
+                logger.debug("right scroll container at max without revealing {}", target.stable_id)
+                break
+            zero_progress_stalls += 1
+            if zero_progress_stalls >= 2:
+                logger.debug("right scroll stalled ({} zero-progress attempts) for {}", zero_progress_stalls, target.stable_id)
+                break
             before = ScrollProgress.capture(container, target)
         return navigator.fillable(target, viewport)
 
@@ -1518,8 +1592,119 @@ class AgentLoop:
             message=reason,
         ))
 
+    def _build_validation_report(
+        self, queue: PendingFieldQueue, record: SourceRecord, index: int,
+    ) -> dict[str, Any]:
+        """Build a pre-upload validation report covering every field & section."""
+        summary = queue.status_summary()
+        blockers = queue.blockers()
+        structured = (
+            record.to_structured_sections()
+            if hasattr(record, "to_structured_sections")
+            else {}
+        )
+        return {
+            "record_index": index,
+            "record_key": record.record_key or "",
+            "ready_for_upload": len(blockers) == 0 and queue.failed == 0,
+            "approved": None,
+            "status_counts": summary,
+            "total_fields": len(queue.items),
+            "verified": summary.get(FieldStatus.VERIFIED.value, 0),
+            "already_correct": summary.get(FieldStatus.ALREADY_CORRECT.value, 0),
+            "filled_unverified": summary.get(FieldStatus.FILLED.value, 0),
+            "failed": queue.failed,
+            "blockers": [
+                {"label": it.label or it.stable_id, "status": it.status.value, "reason": it.status_reason}
+                for it in blockers
+            ],
+            "failed_fields": [
+                {"label": it.label or it.stable_id, "reason": it.status_reason}
+                for it in queue.items if it.failed
+            ],
+            "structured_source": structured,
+        }
+
+    def _request_upload_approval(self, report: dict[str, Any]) -> bool:
+        """Ask for explicit human approval before uploading when gated."""
+        if not self._require_upload_approval and self._upload_approval_callback is None:
+            return True
+        if self._upload_approval_callback is not None:
+            try:
+                return bool(self._upload_approval_callback(report))
+            except Exception as exc:
+                logger.warning("upload approval callback failed: {}", exc)
+                return False
+        # Default safe behaviour when gated with no interactive callback:
+        # never upload silently without explicit approval.
+        return False
+
+    def _click_dialog_button(self, labels: tuple[str, ...]) -> bool:
+        """Click a native confirmation / post-upload modal button if present."""
+        if self._dialog_button_clicker is None:
+            return False
+        try:
+            return bool(self._dialog_button_clicker(labels))
+        except Exception as exc:
+            logger.debug("dialog button click ({}) failed: {}", labels, exc)
+            return False
+
+    def _scroll_upload_button_into_view(self) -> None:
+        """Ensure the Upload Details button sits inside the right-panel viewport."""
+        field_map = self._field_map
+        if field_map is None or field_map.upload_button is None or field_map.upload_button.rect is None:
+            return
+        client_rect = self._client_rect()
+        session = self._field_scroll_session()
+        viewport = self._field_fill_viewport(session, client_rect)
+        if viewport is None:
+            return
+        v_top, v_bottom = viewport[1], viewport[3]
+        btn_rect = field_map.upload_button.rect
+        if btn_rect.top >= v_top and btn_rect.bottom <= v_bottom:
+            return
+        container = self._field_right_container(session)
+        if container is None:
+            return
+        scroller = getattr(session, "scroller", None)
+        backend = getattr(scroller, "_backend", None)
+        mk_first = bool(getattr(getattr(self._executor, "_controls", None), "_mouse_keyboard_first", False))
+        info = getattr(self._target, "info", None)
+        handle = getattr(info, "handle", None)
+        for _ in range(4):
+            if mk_first and scroller is not None:
+                scroller._focus_wheel(container, 500)
+                time.sleep(0.05)
+            elif backend is not None and getattr(container, "has_scroll_pattern", False):
+                backend.scroll_container_pattern(container, 500, handle)
+                backend.container_state(container, handle)
+            self._refresh_field_map_once()
+            fm = self._field_map
+            if fm is not None and fm.upload_button is not None and fm.upload_button.rect is not None:
+                if fm.upload_button.rect.top >= v_top and fm.upload_button.rect.bottom <= v_bottom:
+                    break
+            if not mk_first and getattr(container, "at_max", False):
+                break
+
+    def _live_window_text_blob(self) -> str:
+        """Best-effort UIA text snapshot of the target window for modal status checks."""
+        info = getattr(self._target, "info", None)
+        handle = getattr(info, "handle", None)
+        if not handle:
+            return ""
+        try:
+            from atlas.observe.uia import UiaBackend
+
+            backend = UiaBackend.instance()
+            if backend.available and hasattr(backend, "visible_text_blob"):
+                return backend.visible_text_blob(handle)
+        except Exception:
+            pass
+        return ""
+
     def _submit_field_driven(self, record: SourceRecord, index: int) -> ActionResult | None:
-        """Click the upload button once, then verify with a single VLM observe."""
+        """Click Upload Details, confirm MPF dialog, detect upload status, and advance."""
+        self._scroll_upload_button_into_view()
         field_map = self._field_map
         if field_map is None or field_map.upload_button is None or field_map.upload_button.rect is None:
             logger.warning("no upload button in field map; submit skipped")
@@ -1538,29 +1723,101 @@ class AgentLoop:
         self._last_field = action.field_id or action.reason
         result = self._executor.execute(action)
         self._set(AgentState.SUBMITTING, "SUBMITTING")
-        if result.ok:
+        if not result.ok:
+            result.success = False
+            return result
+
+        # Handle MPF v7.3's "Upload Member Profile Confirmation" (Yes / No) modal
+        # with bounded polling so delayed confirmation dialogs (confirm_delay_ms) work.
+        yes_clicked = False
+        if self._dialog_button_clicker is not None:
+            yes_deadline = time.time() + min(6.0, max(0.2, self._submit_reset_timeout))
+            while not self._stop:
+                if self._click_dialog_button(("yes",)):
+                    yes_clicked = True
+                    break
+                if time.time() >= yes_deadline:
+                    break
+                time.sleep(min(0.05, max(0.01, self._next_poll)))
+
+        need_next = self._max_records == 0 or index < self._max_records
+        verified_ok = self._verify_submit(record, click_load_next=need_next, confirmed_modal=yes_clicked)
+        if verified_ok:
             self._bus.publish(EventType.UPLOAD_COMPLETED, result.to_dict())
             self._snapshot("after-upload", index, record.record_key or "")
-        result.success = result.ok and self._verify_submit(record)
+        result.success = verified_ok
         return result
 
-    def _verify_submit(self, record: SourceRecord) -> bool:
-        """Verify the submit by waiting for the form to reset to the next record.
+    def _verify_submit(
+        self,
+        record: SourceRecord,
+        *,
+        click_load_next: bool = False,
+        confirmed_modal: bool = False,
+    ) -> bool:
+        """Verify submit outcome across both auto-resetting forms and MPF v7.3's
+        modal upload/download lifecycle.
 
-        UIA-first: refresh the left source panel and watch for a source-signature
-        change (new App No / cleared form) each poll - no VLM, no OCR. Only after
-        ``_submit_reset_timeout`` does it take ONE full VLM re-observe and fall
-        back to the legacy success/error-token check. Returns True only on
-        evidence of a successful submit + reset; never blocks forever.
+        Handles:
+        - Upload errors ("upload failed", "server error") -> returns False immediately.
+        - MPF v7.3 post-upload modal ("Upload has been completed successfully" +
+          "Load Another Form") -> clicks "Load Another Form" when more records are
+          requested, then waits for Downloading to complete and a NEW App No to load.
+        - Stuck/duplicate record after "Load Another Form" -> detects same App No
+          and returns False so the record is never double-uploaded.
+        - Direct auto-resetting forms (web / legacy tests) -> detects new App No.
         """
         old_key = record.record_key or ""
         old_sig = sorted(record.pairs.items())
         self._set(AgentState.SUBMIT_VERIFICATION, "SUBMIT_VERIFICATION")
         deadline = time.time() + self._submit_reset_timeout
         last_wait_log = 0.0
+        clicked_next = False
+        upload_completed_seen = False
+
+        _ERROR_TOKENS = (
+            "upload failed", "server error", "server validation failed",
+            "error:", "error occurred", "validation error",
+            "cannot be blank", "missing required",
+        )
+        _SUCCESS_TOKENS = (
+            "upload has been completed successfully",
+            "upload successful",
+            "saved successfully",
+            "record created",
+            "record saved",
+            "data saved",
+        )
+
         while not self._stop and time.time() < deadline:
             self._check_state_budget()
             self._set(AgentState.WAITING_FOR_RESET, "WAITING_FOR_RESET")
+
+            # Check live desktop window status text (modal error / completion).
+            blob = self._live_window_text_blob()
+            if blob:
+                if any(tok in blob for tok in _ERROR_TOKENS):
+                    logger.warning("submit: upload error detected in window: {!r}", blob[:160])
+                    return False
+                if not upload_completed_seen and (
+                    any(tok in blob for tok in _SUCCESS_TOKENS)
+                    or "load another form" in blob
+                ):
+                    upload_completed_seen = True
+                    logger.info("submit: MPF upload completion modal detected")
+                    if click_load_next:
+                        if self._click_dialog_button(("load another form",)):
+                            clicked_next = True
+                            # Reset deadline for download transition
+                            deadline = max(deadline, time.time() + min(10.0, self._submit_reset_timeout))
+                            time.sleep(min(0.05, max(0.01, self._next_poll)))
+                            continue
+                    else:
+                        # Final record uploaded cleanly — no need to load another.
+                        self._invalidate_stale_state()
+                        return True
+
+            # Check if the source record has transitioned to a new record.
             next_record = self._read_source_uia_only()
             if next_record is not None:
                 new_key = next_record.record_key or ""
@@ -1569,7 +1826,24 @@ class AgentLoop:
                     self._publish_reset(old_key, new_key)
                     self._invalidate_stale_state()
                     return True
-                # Same record still showing: the form has not reset yet.
+                # If we clicked Load Another Form, downloading finished (not
+                # showing "downloading"), and we are back on the form page with
+                # the exact same App No, wait a short grace then fail stuck.
+                if clicked_next and blob and "downloading" not in blob and "uploading" not in blob:
+                    if "load another form" not in blob and new_key == old_key:
+                        # Give one brief re-check before declaring stuck record.
+                        time.sleep(0.15)
+                        recheck = self._read_source_uia_only()
+                        if recheck is not None and (recheck.record_key or "") == old_key:
+                            blob2 = self._live_window_text_blob()
+                            if "downloading" not in blob2 and "uploading" not in blob2:
+                                logger.warning(
+                                    "submit: stuck previous record detected after Load Another Form (App No={} unchanged); stopping batch to prevent duplicate upload",
+                                    old_key,
+                                )
+                                self._stop = True
+                                return False
+
             now = time.time()
             if now - last_wait_log >= 10.0:
                 last_wait_log = now
@@ -1582,6 +1856,12 @@ class AgentLoop:
                 return False
             time.sleep(self._next_poll)
 
+        # If we saw upload completed + clicked Load Another Form, wait timed out
+        # with no new record -> do not falsely report reset succeeded.
+        if clicked_next:
+            logger.warning("submit: timed out waiting for next record after Load Another Form")
+            return False
+
         # Timeout: single VLM fallback (legacy success/error-token check).
         logger.info("submit: reset not detected via UIA; one VLM confirmation observe")
         self._force_rebuild = True
@@ -1591,7 +1871,7 @@ class AgentLoop:
             logger.debug("post-submit observe failed: {}", exc)
             analysis = None
         if analysis is None:
-            return True
+            return not confirmed_modal
         scene = analysis.scene
         try:
             next_record = self._extract_record(scene)
@@ -1608,8 +1888,11 @@ class AgentLoop:
         )
         if any(token in text for token in (
             "success", "submitted", "saved successfully", "record created",
-            "upload successful", "record saved", "data saved",
+            "upload successful", "upload has been completed successfully",
+            "load another form", "record saved", "data saved",
         )):
+            if click_load_next and not clicked_next:
+                self._click_dialog_button(("load another form",))
             return True
         return not any(token in text for token in ("error", "failed", "validation error", "invalid", "cannot be blank"))
 
@@ -2936,20 +3219,42 @@ class AgentLoop:
         self._set(AgentState.OBSERVING)
         signature = self._target.signature() if hasattr(self._target, "signature") else ""
         if self._cached_analysis is None or self._force_rebuild or signature != self._last_signature:
+            first_observe = self._cached_analysis is None
             self._last_signature = signature
             self._force_rebuild = False
             # Live desktop forms refresh their UIA geometry after a scroll (the
-            # below-fold fields move into view). Re-merge the current rects so
-            # the reveal pass keeps discovering newly visible fields instead of
-            # working against stale attach-time geometry.
-            if self._field_map_refresh is not None:
+            # below-fold fields move into view). Skip redundant refresh on the
+            # very first observe when a fresh field_map was just supplied.
+            if self._field_map_refresh is not None and not (first_observe and self._field_map is not None and self._field_map.has_form):
                 try:
                     refreshed = self._field_map_refresh()
                     if refreshed is not None:
                         self._field_map = refreshed
                 except Exception as exc:
                     logger.debug("field map refresh failed: {}", exc)
-            analysis = self._target.observe()
+
+            # Fast UIA-direct scene synthesis for desktop field-driven runs:
+            # when UIA already provides both left source and right form controls,
+            # avoid a redundant screenshot + PaddleOCR/VLM cold-start.
+            analysis = None
+            target_info = getattr(self._target, "info", None)
+            if (
+                self._field_driven
+                and self._field_map is not None
+                and self._field_map.has_form
+                and self._field_map.has_source
+                and target_info is not None
+                and getattr(target_info, "handle", None) is not None
+            ):
+                scene = SceneDescription(
+                    window_title=getattr(target_info, "title", "") or "",
+                    layout_summary="uia-anchored",
+                    provider="uia",
+                    screen_offset=tuple(self._field_map.client_origin or (0, 0)),
+                )
+                analysis = SceneAnalysis(scene=scene)
+            else:
+                analysis = self._target.observe()
             if analysis is None:
                 return None, False
             if self._scene_hook is not None:
@@ -3016,8 +3321,15 @@ class AgentLoop:
         return (node.name or node.automation_id or "").strip()
 
     def _collect_source_pairs(self, scene: SceneDescription) -> list[tuple[str, str]]:
-        """Prefer exact UIA/OCR source pairs over the VLM scene pairs."""
+        """Prefer fastest exact UIA source pairs, falling back to OCR then VLM."""
         if self._field_map is not None and self._field_map.has_source:
+            labels = self._field_map.left_labels
+            # Fast UIA-first read: avoids expensive OCR when UIA already exposes
+            # colon-delimited or sibling-paired source values.
+            uia_pairs = pair_source_pairs([], labels) if labels else []
+            uia_valued = sum(1 for _, val in uia_pairs if (val or "").strip())
+            if uia_valued > 0 and (self._ocr_callback is None or uia_valued >= len(uia_pairs)):
+                return uia_pairs
             if self._ocr_callback is not None and self._field_map.left_rect is not None:
                 left = self._field_map.left_rect
                 try:
@@ -3029,18 +3341,13 @@ class AgentLoop:
                     "region": {"left": left.left, "top": left.top, "width": left.width, "height": left.height},
                     "lines": [line.to_dict() for line in lines],
                 })
-                pairs = pair_source_pairs(lines, self._field_map.left_labels)
+                pairs = pair_source_pairs(lines, labels)
                 if pairs:
                     return pairs
-            labels = self._field_map.left_labels
+            if uia_pairs:
+                return uia_pairs
             if labels:
-                # UIA-first: live MPF exposes each source value as a sibling
-                # text node, so geometric pairing recovers real values without
-                # OCR. Only fall back to label-only (empty values) when the
-                # UIA tree has no value nodes at all.
-                return pair_source_pairs([], labels) or [
-                    (self._clean_node_name(label), "") for label in labels
-                ]
+                return [(self._clean_node_name(label), "") for label in labels]
         record = self._source_reader.read(scene)
         return [(label, record.pairs.get(label, "")) for label in record.ordered_labels]
 

@@ -70,11 +70,17 @@ class ScreenGrabber:
         self._mss = mss.mss()
         self._consecutive_failures = 0
         self._fallback_until = 0.0
+        self._target_hwnd: int | None = None
+
+    def set_target_hwnd(self, hwnd: int | None) -> None:
+        """Bind target window HWND for PrintWindow visual capture fallback."""
+        self._target_hwnd = int(hwnd) if hwnd else None
 
     def grab_rect(self, left: int, top: int, width: int, height: int) -> np.ndarray:
         """Grab a rectangle and return an RGB numpy array."""
         if time.time() < self._fallback_until:
-            return self._grab_bitblt(left, top, width, height)
+            image = self._grab_bitblt(left, top, width, height)
+            return self._maybe_printwindow(image, left, top, width, height)
         try:
             image = self._grab_mss(left, top, width, height)
         except Exception as exc:
@@ -84,16 +90,136 @@ class ScreenGrabber:
                 logger.warning(
                     "mss grab failed {}x ({}): switching to BitBlt fallback", self._consecutive_failures, exc
                 )
-                return self._grab_bitblt(left, top, width, height)
+                return self._maybe_printwindow(self._grab_bitblt(left, top, width, height), left, top, width, height)
             logger.debug("mss grab failed ({}): re-initialising grabber: {}", self._consecutive_failures, exc)
             self._reinit()
             try:
                 image = self._grab_mss(left, top, width, height)
             except Exception as retry_exc:
                 logger.warning("mss grab failed after reinit ({}): using BitBlt fallback", retry_exc)
-                return self._grab_bitblt(left, top, width, height)
+                return self._maybe_printwindow(self._grab_bitblt(left, top, width, height), left, top, width, height)
         self._consecutive_failures = 0
-        return image
+        return self._maybe_printwindow(image, left, top, width, height)
+
+    def _maybe_printwindow(
+        self, image: np.ndarray, left: int, top: int, width: int, height: int
+    ) -> np.ndarray:
+        """If screen DC returned all-black (e.g. locked desktop) and target HWND is set,
+        capture the real rendered pixels via Win32 PrintWindow (including open ComboLBox popups)."""
+        if self._target_hwnd is None or image.size == 0 or int(image.max()) > 0:
+            return image
+        pw = self._grab_printwindow(left, top, width, height)
+        return pw if pw is not None else image
+
+    @staticmethod
+    def _print_single_hwnd(hwnd: int) -> tuple[tuple[int, int, int, int], np.ndarray] | None:
+        try:
+            import ctypes
+            import win32gui
+            import win32ui
+
+            if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+                return None
+            l, t, r, b = win32gui.GetWindowRect(hwnd)
+            w, h = r - l, b - t
+            if w <= 0 or h <= 0:
+                return None
+            # Detect mixed-DPI scaling (e.g. DPI-aware Python at 125% capturing
+            # a 96-DPI WinForms window: PrintWindow renders at 96-DPI into the
+            # top-left sub-rect, so capture at logical size and scale to match
+            # physical GetWindowRect coordinates 1:1).
+            scale = 1.0
+            try:
+                win_dpi = int(ctypes.windll.user32.GetDpiForWindow(int(hwnd))) or 96
+                hmon = ctypes.windll.user32.MonitorFromWindow(int(hwnd), 2)
+                dx, dy = ctypes.c_uint(96), ctypes.c_uint(96)
+                if ctypes.windll.shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                    mon_dpi = int(dy.value) or 96
+                    if mon_dpi > 0 and win_dpi > 0:
+                        scale = mon_dpi / float(win_dpi)
+            except Exception:
+                scale = 1.0
+            cap_w = max(1, int(round(w / scale))) if scale > 1.01 else w
+            cap_h = max(1, int(round(h / scale))) if scale > 1.01 else h
+
+            hwnd_dc = win32gui.GetWindowDC(hwnd)
+            mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+            save_dc = mfc_dc.CreateCompatibleDC()
+            bmp = win32ui.CreateBitmap()
+            bmp.CreateCompatibleBitmap(mfc_dc, cap_w, cap_h)
+            save_dc.SelectObject(bmp)
+            try:
+                ctypes.windll.user32.PrintWindow(int(hwnd), save_dc.GetSafeHdc(), 2)
+                bits = bmp.GetBitmapBits(True)
+                arr = np.frombuffer(bits, dtype=np.uint8).reshape((cap_h, cap_w, 4))
+                rgb = arr[:, :, :3][:, :, ::-1].copy()
+                if (cap_w, cap_h) != (w, h):
+                    from PIL import Image
+
+                    rgb = np.asarray(Image.fromarray(rgb).resize((w, h), Image.BILINEAR))
+                return ((l, t, r, b), rgb)
+            finally:
+                win32gui.DeleteObject(bmp.GetHandle())
+                save_dc.DeleteDC()
+                mfc_dc.DeleteDC()
+                win32gui.ReleaseDC(hwnd, hwnd_dc)
+        except Exception:
+            return None
+
+    def _grab_printwindow(self, left: int, top: int, width: int, height: int) -> np.ndarray | None:
+        if self._target_hwnd is None or width <= 0 or height <= 0:
+            return None
+        try:
+            import win32gui
+            import win32process
+
+            canvas = np.zeros((height, width, 3), dtype=np.uint8)
+            painted = False
+
+            def _blit(rect: tuple[int, int, int, int], rgb: np.ndarray) -> None:
+                nonlocal painted
+                wl, wt, wr, wb = rect
+                ix1 = max(left, wl)
+                iy1 = max(top, wt)
+                ix2 = min(left + width, wr)
+                iy2 = min(top + height, wb)
+                if ix2 <= ix1 or iy2 <= iy1:
+                    return
+                src = rgb[iy1 - wt : iy2 - wt, ix1 - wl : ix2 - wl]
+                canvas[iy1 - top : iy2 - top, ix1 - left : ix2 - left] = src
+                painted = True
+
+            main_shot = self._print_single_hwnd(self._target_hwnd)
+            if main_shot is not None:
+                _blit(*main_shot)
+
+            # Composite any visible ComboLBox popup window owned by target process on top.
+            _, target_pid = win32process.GetWindowThreadProcessId(self._target_hwnd)
+            popups: list[int] = []
+
+            def _find_popups(h: int, _: Any) -> bool:
+                try:
+                    if not win32gui.IsWindowVisible(h):
+                        return True
+                    cls = (win32gui.GetClassName(h) or "").lower()
+                    if "combolbox" not in cls:
+                        return True
+                    _, pid = win32process.GetWindowThreadProcessId(h)
+                    if int(pid) == int(target_pid):
+                        popups.append(int(h))
+                except Exception:
+                    pass
+                return True
+
+            win32gui.EnumWindows(_find_popups, None)
+            for ph in popups:
+                pshot = self._print_single_hwnd(ph)
+                if pshot is not None:
+                    _blit(*pshot)
+
+            return canvas if painted else None
+        except Exception:
+            return None
 
     def _grab_mss(self, left: int, top: int, width: int, height: int) -> np.ndarray:
         shot = self._mss.grab({"left": left, "top": top, "width": width, "height": height})

@@ -552,13 +552,17 @@ class ActionExecutor:
         """
         if self._sandbox is None:
             return
+        cfg = getattr(self._sandbox, "_config", None)
+        if cfg is not None and not getattr(cfg, "auto_refocus", True):
+            return
         try:
             import win32gui
 
             target = self._sandbox.validate_target()
             if target is None or not getattr(target, "handle", None):
                 return
-            if win32gui.GetForegroundWindow() == target.handle:
+            fg = win32gui.GetForegroundWindow()
+            if fg == target.handle or fg == 0:
                 return
             ExecutionSandbox._refocus_target(target)
         except Exception as exc:
@@ -599,7 +603,10 @@ class ActionExecutor:
         elif action.type == ActionType.CLEAR:
             self._controls.clear(bbox, action.field_id)
         elif action.type == ActionType.SELECT and value is not None:
-            outcome = self._controls.select_option(bbox, value, action.options, action.field_id)
+            sel_field_id = action.field_id
+            if sel_field_id and sel_field_id.startswith("h:") and action.reason:
+                sel_field_id = f"{sel_field_id}:{action.reason}"
+            outcome = self._controls.select_option(bbox, value, action.options, sel_field_id)
             if not outcome.ok:
                 return ActionResult(action=action, success=False, message=outcome.evidence)
         elif action.type == ActionType.TOGGLE and value is not None:
@@ -657,16 +664,24 @@ class ActionExecutor:
         target value (no-op detection), else None.
 
         Only called for verifiable value actions when ``noop_detect`` is on.
-        A pre-write MATCH means the write can be skipped entirely - this is
-        the Sub Caste / Nakshatra "reset" case where the value never actually
-        changed. Reported as ``ACTION_SUCCESS_VERIFICATION_ALREADY_CORRECT``
-        (verified, so it never counts as UNKNOWN and never re-fills).
+        Uses a single fast non-OCR/non-clipboard read (UIA or DOM target) when
+        available so blank fields never incur expensive PaddleOCR/clipboard
+        read-recovery before writing.
         """
+        self._refresh_geometry(action)
         with Timer() as pre_timer:
-            vresult = self._verify(action)
+            vresult = self._fast_precheck_verify(action)
         self._record_stage(action, "noop", pre_timer.elapsed)
-        if not vresult.is_match:
+        if vresult is None or not vresult.is_match:
             return None
+        # If a preceding focus CLICK opened this dropdown popup, dismiss it
+        # cleanly before skipping SELECT so the open popup never intercepts
+        # the next field's click and overwrites this field's value!
+        if action.type is ActionType.SELECT:
+            try:
+                self._controls.press_escape()
+            except Exception:
+                pass
         result = ActionResult(
             action=action,
             success=True,
@@ -679,6 +694,26 @@ class ActionExecutor:
             self._recovery.on_success(action.field_id)
         self._publish_verification(action, vresult, 0, geometry=self._current_geometry())
         return result
+
+    def _fast_precheck_verify(self, action: Action) -> VerificationResult | None:
+        """Single cheap read for pre-write no-op detection (never triggers OCR/clipboard recovery)."""
+        if action.value is None:
+            return None
+        inner = getattr(self._verifier, "_verifier", self._verifier)
+        verifiers = getattr(inner, "_verifiers", None)
+        if isinstance(verifiers, list):
+            # Prefer pure UIA read-back on desktop targets (never invoke desktop
+            # TargetFieldVerifier which uses clipboard.read_focused()!). Fall back
+            # to TargetFieldVerifier only on web targets where UIA is absent.
+            uia_only = [v for v in verifiers if getattr(v, "name", "") == "uia"]
+            fast = uia_only or [v for v in verifiers if getattr(v, "name", "") == "target"]
+            if fast:
+                for v in fast:
+                    res = VerificationEngine(v).verify(action.bbox, action.value, action.field_id)
+                    if res.is_match:
+                        return res
+                return None
+        return self._verify(action)
 
     def _verify(self, action: Action) -> VerificationResult:
         if action.value is None:

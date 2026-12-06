@@ -18,8 +18,9 @@ from atlas.core.logging import logger
 class ClipboardEngine:
     """Thread-safe-ish clipboard wrapper with restore semantics."""
 
-    def __init__(self, driver: InputDriver | None = None) -> None:
+    def __init__(self, driver: InputDriver | None = None, paste_settle: float = 0.03) -> None:
         self._driver = driver
+        self._paste_settle = max(0.0, float(paste_settle))
 
     def get_text(self) -> str:
         try:
@@ -39,7 +40,8 @@ class ClipboardEngine:
         self.set_text(text)
         if self._driver is not None:
             self._driver.hotkey("ctrl", "v")
-        time.sleep(0.1)
+        if self._paste_settle > 0:
+            time.sleep(self._paste_settle)
 
     #: Written to the clipboard before every read-back so a no-op Ctrl+A/Ctrl+C
     #: (nothing was actually focused/selected) is unambiguously detectable

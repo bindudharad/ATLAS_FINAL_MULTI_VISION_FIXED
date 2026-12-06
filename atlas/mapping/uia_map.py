@@ -38,6 +38,12 @@ NOISE_LABELS_EXACT = {
     "collapse", "expand", "exit", "close", "log", "debug", "f12", "esc",
     "workflow start", "workflow", "click here", "loading", "please wait",
     "record", "ecord", "field", "menu", "toolbar", "status", "console",
+    # MPF Form Filling Software (7.3) chrome & Shift/Project Details panels
+    "project details", "shift details", "shift time left", "start mpf",
+    "view pro", "pro no", "s date", "e date", "minimu", "minimum",
+    "finish", "balance", "qty", "shift", "from", "to", "total",
+    "take screenshot", "load another form", "go to main page",
+    "upload details", "yes", "no", "ok", "cancel",
 }
 
 #: Section headers in the MPF-style form. These group fields; they are never
@@ -49,6 +55,10 @@ NOISE_SECTION_HEADERS = {
     "family information",
     "education and career information",
     "upload details",
+    "mpf (form filling page)",
+    "mpf (uploading form)",
+    "mpf (downloading form)",
+    "upload member profile confirmation",
 }
 
 #: Instructional / toast / status sentences seen contaminating the source
@@ -63,6 +73,12 @@ NOISE_PHRASE_FRAGMENTS = (
     "waiting for you to click",
     "anchor accepted",
     "attach mode",
+    "kindly wait",
+    "upload has been completed",
+    "would you like to upload",
+    "downloading the form",
+    "uploading the form",
+    "mpf form filling software",
 )
 
 
@@ -83,6 +99,9 @@ def is_noise_label(label: str) -> bool:
     if norm in NOISE_LABELS_EXACT:
         return True
     if norm in NOISE_SECTION_HEADERS:
+        return True
+    # Pure countdown timer / clock strings (e.g. "03:59:53" in Shift Details).
+    if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", norm):
         return True
     for frag in NOISE_PHRASE_FRAGMENTS:
         if frag in norm:
@@ -233,16 +252,62 @@ class UiaFieldMapBuilder:
         # derived sets are identical to before - only the walk count changes.
         # Backends without ``descendants`` (test fakes) fall back to the old
         # per-method walks via ``nodes=None``.
-        _walk = getattr(self._backend, "descendants", None)
-        nodes = _walk(hwnd) if callable(_walk) else None
+        nodes = None
+        if light:
+            _fast_refresh = getattr(self._backend, "refresh_win32_nodes", None)
+            if callable(_fast_refresh):
+                try:
+                    nodes = _fast_refresh(hwnd)
+                except Exception:
+                    nodes = None
+        if nodes is None:
+            _walk = getattr(self._backend, "descendants", None)
+            nodes = _walk(hwnd) if callable(_walk) else None
         if nodes is not None:
             editable = self._backend.editable_fields(hwnd, nodes=nodes)
         else:
             editable = self._backend.editable_fields(hwnd)
+        # Include disabled right-side form controls (e.g. read-only App No and
+        # temporarily disabled cascading dropdowns like Sub Cast By Cast) so
+        # the queue verifies pre-filled read-only fields and tracks dependents.
+        if nodes is not None:
+            seen_ids = {id(n) for n in editable}
+            for n in nodes:
+                if id(n) in seen_ids or n.rect is None or n.rect.width <= 0 or n.rect.height <= 0:
+                    continue
+                if n.rect.center[0] < mid_x:
+                    continue
+                is_dtp = "sysdatetimepick32" in (n.class_name or "").lower() or "datetimepicker" in (n.class_name or "").lower()
+                if n.control_type in {"Edit", "ComboBox", "Calendar"} or is_dtp:
+                    editable.append(n)
+                    seen_ids.add(id(n))
+
+        # Exclude left-side read-only/rich source panels (e.g. WinForms
+        # RichEdit20W "Record summary" / txtSourcePanel) from form fields.
+        def _is_left_source_edit(node: UiaNode) -> bool:
+            if node.rect is None or node.rect.center[0] >= mid_x:
+                return False
+            if node.control_type != "Edit":
+                return False
+            cls = (node.class_name or "").lower()
+            val = node.value or ""
+            return (
+                "richedit" in cls
+                or "source" in (node.automation_id or "").lower()
+                or "record summary" in (node.name or "").lower()
+                or (val.count(":") >= 3 and ("\n" in val or "\r" in val))
+            )
+
+        left_source_edits = [n for n in (nodes or []) if _is_left_source_edit(n)]
+        left_source_ids = {id(n) for n in left_source_edits}
+
         # editable_fields already does the recursive fallback internally.
-        right_fields = [n for n in editable if n.rect is not None and n.rect.center[0] >= mid_x]
+        right_fields = [
+            n for n in editable
+            if n.rect is not None and n.rect.center[0] >= mid_x and id(n) not in left_source_ids
+        ]
         if not right_fields:
-            right_fields = editable
+            right_fields = [n for n in editable if id(n) not in left_source_ids]
         right_fields = [self._attach_declared(n, hwnd) for n in right_fields]
 
         # NOTE: no scrolling happens here, on purpose. Scrolling below the fold
@@ -274,6 +339,9 @@ class UiaFieldMapBuilder:
             and _is_meaningful_label(n.name)
             and _node_parent_name(n) not in right_form_parents
         ]
+        for src_node in left_source_edits:
+            if src_node not in left_labels:
+                left_labels.insert(0, src_node)
 
         if nodes is not None:
             upload_button = self._pick_upload_button(self._backend.buttons(hwnd, nodes=nodes))
@@ -401,16 +469,52 @@ def pair_source_pairs(
         text = (text or "").strip()
         if not text:
             continue
-        parts = re.split(r"[:：]\s*", text, maxsplit=1)
-        if len(parts) == 2 and parts[0].strip():
-            label = _clean_label(parts[0])
-            if label and not is_noise_label(label) and label not in pairs and parts[1].strip():
-                pairs[label] = parts[1].strip()
-                ordered.append(label)
+        for subline in text.splitlines():
+            subline = subline.strip()
+            if not subline:
+                continue
+            parts = re.split(r"[:：]\s*", subline, maxsplit=1)
+            if len(parts) == 2 and parts[0].strip():
+                label = _clean_label(parts[0])
+                if label and not is_noise_label(label) and label not in pairs and parts[1].strip():
+                    pairs[label] = parts[1].strip()
+                    ordered.append(label)
 
     consumed: set[int] = set()
-    if uia_labels:
-        rows = _group_same_row([n for n in uia_labels if n.rect is not None])
+    # 1b) Direct UIA colon-delimited lines (including multi-line text/document
+    #     controls like MPF v7.3's left source panel: "App No:31850251").
+    for node in uia_labels or []:
+        raw_sources = [getattr(node, "name", "") or "", getattr(node, "value", "") or ""]
+        matched_colon = False
+        for raw_text in raw_sources:
+            if not raw_text or (":" not in raw_text and "：" not in raw_text):
+                continue
+            for subline in str(raw_text).splitlines():
+                subline = subline.strip()
+                if not subline or is_noise_label(subline):
+                    continue
+                parts = re.split(r"[:：]\s*", subline, maxsplit=1)
+                if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+                    label = _clean_label(parts[0])
+                    val = parts[1].strip()
+                    if label and not is_noise_label(label) and not is_noise_label(val) and label not in pairs:
+                        pairs[label] = val
+                        ordered.append(label)
+                        matched_colon = True
+        if matched_colon:
+            consumed.add(id(node))
+
+    # When a structured multi-line source document (e.g. WinForms RichTextBox
+    # "Record summary") already yielded colon-delimited pairs, skip geometric
+    # sibling pairing and leftover label fallbacks so sidebar chrome (Shift
+    # Details / Project Details numbers) cannot contaminate the extracted record.
+    colon_extracted_count = len(pairs)
+    has_multiline_source = any(
+        id(n) in consumed and ("\n" in (getattr(n, "value", "") or "") or "\r" in (getattr(n, "value", "") or ""))
+        for n in (uia_labels or [])
+    )
+    if uia_labels and not (has_multiline_source and colon_extracted_count >= 5):
+        rows = _group_same_row([n for n in uia_labels if n.rect is not None and id(n) not in consumed])
         for row in rows:
             # Menu/toolbar fragments and duplicate form labels that land on a
             # source row belong to other parent groups; drop them so a row
@@ -450,19 +554,20 @@ def pair_source_pairs(
         if n.rect is not None and n.rect.width > 120
     }
 
-    for node in uia_labels or []:
-        if id(node) in consumed:
-            continue
-        label = _clean_label(node.name)
-        if not label or label in pairs or is_noise_label(label):
-            continue
-        remainder = ""
-        for text in ocr_texts:
-            if text.lower().startswith(label.lower()) and text.lower() not in header_texts:
-                remainder = re.sub(r"^[^\w]*", "", text[len(label):]).lstrip(":： \t")
-                break
-        pairs[label] = remainder
-        ordered.append(label)
+    if not (has_multiline_source and colon_extracted_count >= 5):
+        for node in uia_labels or []:
+            if id(node) in consumed:
+                continue
+            label = _clean_label(node.name)
+            if not label or label in pairs or is_noise_label(label):
+                continue
+            remainder = ""
+            for text in ocr_texts:
+                if text.lower().startswith(label.lower()) and text.lower() not in header_texts:
+                    remainder = re.sub(r"^[^\w]*", "", text[len(label):]).lstrip(":： \t")
+                    break
+            pairs[label] = remainder
+            ordered.append(label)
 
     return [(label, pairs[label]) for label in ordered]
 
@@ -595,7 +700,30 @@ def _source_label_nodes(left_labels: list[UiaNode]) -> list[UiaNode]:
             if gap <= 170 and _same_parent_group(left_node, right_node):
                 value_ids.add(id(right_node))
     result: list[UiaNode] = []
+    seen_multiline: set[str] = set()
     for node in left_labels or []:
+        # Expand multi-line colon-delimited source documents (e.g. WinForms
+        # RichTextBox "Record summary" with "App No:50001077\rFull Name:...")
+        # into individual label candidates so hybrid mapping binds every field.
+        raw_val = getattr(node, "value", None) or ""
+        if raw_val and (":" in raw_val or "：" in raw_val) and ("\n" in raw_val or "\r" in raw_val):
+            for idx, subline in enumerate(str(raw_val).splitlines()):
+                subline = subline.strip()
+                if not subline or is_noise_label(subline):
+                    continue
+                parts = re.split(r"[:：]\s*", subline, maxsplit=1)
+                if len(parts) == 2 and parts[0].strip():
+                    lbl = _clean_label(parts[0])
+                    if lbl and not is_noise_label(lbl) and lbl.lower() not in seen_multiline:
+                        seen_multiline.add(lbl.lower())
+                        base_rect = node.rect or BBox(0, 0, 100, 20)
+                        result.append(UiaNode(
+                            name=lbl,
+                            control_type="Text",
+                            rect=BBox(base_rect.left, base_rect.top + idx * 18, min(100, base_rect.width), 16),
+                            value=parts[1].strip(),
+                        ))
+            continue
         if node.rect is None:
             continue
         if id(node) in value_ids:
@@ -678,7 +806,10 @@ def build_hybrid_mappings(
             used_sources.add(best_source)
             used_fields.add(id(field))
 
-    # Pass 2 - nearest-right geometry for named fields still unmatched.
+    # Pass 2 - nearest-right geometry ONLY for fields whose label/source are NOT
+    # distinct known concepts (never map App No -> MBI Code or MBI Code -> Full
+    # Name merely by visual proximity).
+    known_concepts = mapper.aliases.known()
     for field in right_fields:
         if id(field) in used_fields:
             continue
@@ -688,6 +819,7 @@ def build_hybrid_mappings(
             continue
         if field.rect is None:
             continue
+        target_canonical = mapper.aliases.resolve(fname or faid)
         ox, oy = client_origin
         fx, fy = field.rect.center
         best_dist: float | None = None
@@ -695,6 +827,14 @@ def build_hybrid_mappings(
         for node in source_pool:
             source = _clean_label(node.name)
             if not source or source in used_sources or node.rect is None:
+                continue
+            source_canonical = mapper.aliases.resolve(source)
+            # Never cross-map two distinct known domain fields by geometry!
+            if (
+                source_canonical in known_concepts
+                and target_canonical in known_concepts
+                and source_canonical != target_canonical
+            ):
                 continue
             lx, ly = node.rect.center
             if fx <= lx:

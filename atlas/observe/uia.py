@@ -93,6 +93,238 @@ TEXT_CONTROL_TYPES = {"Text", "Static", "Document"}
 #: tree / grid containers) so a read-back never grabs popup list items.
 _VALUE_CONTROL_TYPES = {"Edit", "ComboBox", "Calendar", "Spinner"}
 
+#: Win32 / WinForms class-name fragments for native DateTimePicker controls.
+#: WinForms exposes ``SysDateTimePick32`` with UIA ``control_type="Pane"``;
+#: treating it as a value-bearing date picker prevents missing Date Of Birth.
+_DTP_CLASS_HINTS = ("sysdatetimepick32", "datetimepicker")
+
+
+def _is_win32_dtp(class_name: str | None) -> bool:
+    cls = (class_name or "").lower()
+    return any(hint in cls for hint in _DTP_CLASS_HINTS)
+
+
+def _is_win32_combobox(class_name: str | None, control_type: str | None = None) -> bool:
+    cls = (class_name or "").lower()
+    return "combobox" in cls or (control_type or "") == "ComboBox"
+
+
+def _send_message_w(hwnd: int, msg: int, wparam: int, lparam: Any) -> int:
+    """64-bit-safe wrapper around ``user32.SendMessageW``."""
+    import ctypes
+    from ctypes import wintypes
+
+    fn = ctypes.windll.user32.SendMessageW
+    fn.restype = ctypes.c_ssize_t
+    if isinstance(lparam, int):
+        fn.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+        return int(fn(wintypes.HWND(int(hwnd)), int(msg), int(wparam), int(lparam)))
+    fn.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_void_p]
+    return int(fn(wintypes.HWND(int(hwnd)), int(msg), int(wparam), ctypes.cast(lparam, ctypes.c_void_p)))
+
+
+def _win32_combo_options(hwnd: int | None) -> list[str]:
+    """Read every item of a native Win32/WinForms ComboBox via CB_GETLBTEXT."""
+    if not hwnd:
+        return []
+    try:
+        import ctypes
+
+        CB_GETCOUNT = 0x0146
+        CB_GETLBTEXT = 0x0148
+        CB_GETLBTEXTLEN = 0x0149
+        count = _send_message_w(int(hwnd), CB_GETCOUNT, 0, 0)
+        if count <= 0 or count > 5000:
+            return []
+        items: list[str] = []
+        for idx in range(count):
+            length = _send_message_w(int(hwnd), CB_GETLBTEXTLEN, idx, 0)
+            if length < 0 or length > 4096:
+                continue
+            buf = ctypes.create_unicode_buffer(length + 2)
+            res = _send_message_w(int(hwnd), CB_GETLBTEXT, idx, buf)
+            if res >= 0:
+                items.append(buf.value)
+        return items
+    except Exception:
+        return []
+
+
+def _win32_combo_current_text(hwnd: int | None) -> str | None:
+    """Read the currently selected item text of a Win32/WinForms ComboBox.
+
+    Returns ``""`` when nothing is selected (``CB_GETCURSEL == -1``) so callers
+    never confuse an empty dropdown with its field label, and ``None`` when
+    ``hwnd`` is not a reachable Win32 ComboBox.
+    """
+    if not hwnd:
+        return None
+    try:
+        import ctypes
+
+        CB_GETCOUNT = 0x0146
+        CB_GETCURSEL = 0x0147
+        CB_GETLBTEXT = 0x0148
+        CB_GETLBTEXTLEN = 0x0149
+        count = _send_message_w(int(hwnd), CB_GETCOUNT, 0, 0)
+        if count < 0:
+            return None
+        idx = _send_message_w(int(hwnd), CB_GETCURSEL, 0, 0)
+        if idx < 0 or idx >= count:
+            return ""
+        length = _send_message_w(int(hwnd), CB_GETLBTEXTLEN, idx, 0)
+        if length <= 0 or length > 4096:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 2)
+        res = _send_message_w(int(hwnd), CB_GETLBTEXT, idx, buf)
+        return buf.value if res >= 0 else ""
+    except Exception:
+        return None
+
+
+def _win32_combo_select(hwnd: int | None, value: str) -> tuple[bool, list[str]]:
+    """Select an exact normalized option on a Win32/WinForms ComboBox and fire
+    ``CBN_SELCHANGE`` on its parent so WinForms cascading handlers run."""
+    if not hwnd or not str(value or "").strip():
+        return False, []
+    options = _win32_combo_options(hwnd)
+    if not options:
+        return False, []
+    try:
+        from atlas.act.controls import exact_option_match
+
+        match_idx: int | None = None
+        for idx, opt in enumerate(options):
+            if exact_option_match(opt, value):
+                match_idx = idx
+                break
+        if match_idx is None:
+            return False, options
+
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        user32.GetDlgCtrlID.argtypes = [wintypes.HWND]
+        user32.GetDlgCtrlID.restype = ctypes.c_int
+
+        CB_SETCURSEL = 0x014E
+        CB_GETCURSEL = 0x0147
+        WM_COMMAND = 0x0111
+        CBN_SELCHANGE = 1
+        CBN_SELENDOK = 9
+
+        _send_message_w(int(hwnd), CB_SETCURSEL, match_idx, 0)
+        cur = _send_message_w(int(hwnd), CB_GETCURSEL, 0, 0)
+        if cur != match_idx:
+            return False, options
+
+        parent = int(user32.GetParent(wintypes.HWND(int(hwnd))) or 0)
+        ctrl_id = int(user32.GetDlgCtrlID(wintypes.HWND(int(hwnd)))) & 0xFFFF
+        if parent:
+            _send_message_w(parent, WM_COMMAND, (CBN_SELENDOK << 16) | ctrl_id, int(hwnd))
+            _send_message_w(parent, WM_COMMAND, (CBN_SELCHANGE << 16) | ctrl_id, int(hwnd))
+        return True, options
+    except Exception as exc:
+        logger.debug("win32 combo select failed (hwnd={}): {}", hwnd, exc)
+        return False, options
+
+
+def _win32_dtp_text(hwnd: int | None) -> str | None:
+    """Read the formatted display date of a Win32 ``SysDateTimePick32`` control
+    across processes via ``WM_GETTEXT``."""
+    if not hwnd:
+        return None
+    try:
+        import ctypes
+
+        WM_GETTEXT = 0x000D
+        buf = ctypes.create_unicode_buffer(256)
+        nchars = _send_message_w(int(hwnd), WM_GETTEXT, 256, buf)
+        if nchars > 0 and buf.value.strip():
+            return buf.value.strip()
+        return None
+    except Exception:
+        return None
+
+
+def _win32_dtp_set_date(hwnd: int | None, day: int, month: int, year: int) -> bool:
+    """Set a Win32/WinForms ``SysDateTimePick32`` (``dd MMMM yyyy``) directly
+    via segment messages without stealing focus or opening MonthCalendar.
+
+    Uses leap-year-safe ordering (Day=01 -> Year -> Month -> Day) so dates such
+    as ``29 February 1992`` never get clamped when the prior year is non-leap.
+    """
+    if not hwnd:
+        return False
+    try:
+        h = int(hwnd)
+        WM_LBUTTONDOWN = 0x0201
+        WM_LBUTTONUP = 0x0202
+        WM_KEYDOWN = 0x0100
+        WM_KEYUP = 0x0101
+        WM_CHAR = 0x0102
+        VK_RIGHT = 0x27
+        VK_LEFT = 0x25
+
+        # Click the leftmost (day) segment in client coordinates.
+        lp = (10 << 16) | 10
+        _send_message_w(h, WM_LBUTTONDOWN, 1, lp)
+        _send_message_w(h, WM_LBUTTONUP, 0, lp)
+
+        def _digits(s: str) -> None:
+            for ch in s:
+                vk = ord(ch)
+                _send_message_w(h, WM_KEYDOWN, vk, 0)
+                _send_message_w(h, WM_CHAR, vk, 0)
+                _send_message_w(h, WM_KEYUP, vk, 0)
+
+        def _vk(vk: int) -> None:
+            _send_message_w(h, WM_KEYDOWN, vk, 0)
+            _send_message_w(h, WM_KEYUP, vk, 0)
+
+        _digits("01")
+        _vk(VK_RIGHT)
+        _vk(VK_RIGHT)
+        _digits(f"{int(year):04d}")
+        _vk(VK_LEFT)
+        _digits(f"{int(month):02d}")
+        _vk(VK_LEFT)
+        _digits(f"{int(day):02d}")
+        return True
+    except Exception as exc:
+        logger.debug("win32 dtp set date failed (hwnd={}): {}", hwnd, exc)
+        return False
+
+
+def _win32_button_click(hwnd: int | None) -> bool:
+    """Click a native Win32/WinForms button via ``BM_CLICK`` (focus-safe)."""
+    if not hwnd:
+        return False
+    try:
+        import win32gui
+
+        if not win32gui.IsWindow(int(hwnd)) or not win32gui.IsWindowEnabled(int(hwnd)):
+            return False
+        BM_CLICK = 0x00F5
+        _send_message_w(int(hwnd), BM_CLICK, 0, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _is_valid_win32_window(hwnd: int | None) -> bool:
+    if not hwnd:
+        return False
+    try:
+        import win32gui
+
+        return bool(win32gui.IsWindow(int(hwnd)))
+    except Exception:
+        return False
+
 #: UIA control types that are the drop-down popup of a combobox / listbox.
 #: These host the ``SelectionItemPattern`` that lets the agent select an option
 #: DIRECTLY - no focus click, no arrow keys, no Enter, no dropdown animation
@@ -108,7 +340,10 @@ _SELECTION_ITEM_TYPES = {
 
 #: How long a freshly-read option list stays cached for a field before it is
 #: re-read from the live tree.
-_OPTION_CACHE_TTL = 3.0
+#: Session-level TTL (seconds) for cached dropdown option lists. Static lists
+#: (State, District, Religion, Cast, Height, Weight, Education, ...) stay warm
+#: across records; cascading dependents call ``invalidate_options()`` on parent change.
+_OPTION_CACHE_TTL = 600.0
 
 #: UIA pattern names probed when resolving a direct selection target.
 _SELECTION_PATTERNS = ("SelectionItem", "Selection", "ExpandCollapse")
@@ -194,12 +429,14 @@ class UiaNode:
 
     @property
     def editable(self) -> bool:
-        return self.control_type in EDITABLE_CONTROL_TYPES and self.enabled
+        return (self.control_type in EDITABLE_CONTROL_TYPES or _is_win32_dtp(self.class_name)) and self.enabled
 
     @property
     def element_type(self) -> ElementType:
         if self.type_override is not None:
             return self.type_override
+        if _is_win32_dtp(self.class_name):
+            return ElementType.DATE_PICKER
         if self.control_type == "Edit" and self.password:
             return ElementType.PASSWORD
         return _CONTROL_TYPE_MAP.get(self.control_type, ElementType.UNKNOWN)
@@ -466,6 +703,11 @@ class UiaBackend:
         self._window = None
         self._scroll_container_cache: dict[tuple[int, tuple[int, int, int, int] | None], tuple[float, list[ScrollContainer]]] = {}
         self._option_cache: dict[tuple[int, tuple[int, int, int, int]], tuple[float, list[str]]] = {}
+        self._value_info_cache: dict[tuple[int, tuple[int, int, int, int]], Any] = {}
+        self._bbox_node_cache: dict[tuple[int, tuple[int, int, int, int]], UiaNode] = {}
+        self._button_cache: dict[int, list[UiaNode]] = {}
+        self._last_win32_snapshot: dict[int, tuple[frozenset[int], list[UiaNode]]] = {}
+        self.uia_scan_count: int = 0
         try:
             from pywinauto import Desktop
             from pywinauto.controls.uiawrapper import UIAElementInfo
@@ -517,6 +759,7 @@ class UiaBackend:
         """Return every UIA descendant of a window handle (read order)."""
         if not self._available:
             return []
+        self.uia_scan_count = getattr(self, "uia_scan_count", 0) + 1
         window = self._window_for(handle)
         if window is None:
             return []
@@ -526,15 +769,171 @@ class UiaBackend:
             logger.debug("descendants({}) failed: {}", handle, exc)
             return []
         nodes = []
+        bbox_cache = getattr(self, "_bbox_node_cache", None)
+        if bbox_cache is None:
+            bbox_cache = {}
+            self._bbox_node_cache = bbox_cache
+        val_cache = getattr(self, "_value_info_cache", None)
+        if val_cache is None:
+            val_cache = {}
+            self._value_info_cache = val_cache
+        btn_cache = getattr(self, "_button_cache", None)
+        if btn_cache is None:
+            btn_cache = {}
+            self._button_cache = btn_cache
+        btn_list: list[UiaNode] = []
+        for k in [k for k in bbox_cache if k[0] == handle]:
+            bbox_cache.pop(k, None)
+        for k in [k for k in val_cache if k[0] == handle]:
+            val_cache.pop(k, None)
         for wrapper in wrappers:
             try:
-                node = self._flatten(wrapper.element_info)
+                info = wrapper.element_info
+                node = self._flatten(info, include_details=False)
             except Exception:
                 continue
             if node is not None:
                 nodes.append(node)
+                if node.rect is not None and node.rect.width > 0 and node.rect.height > 0:
+                    if node.control_type in _VALUE_CONTROL_TYPES or _is_win32_dtp(node.class_name):
+                        rkey = (handle, (node.rect.x, node.rect.y, node.rect.width, node.rect.height))
+                        bbox_cache[rkey] = node
+                        val_cache[rkey] = info
+                    if node.control_type in {"Button", "SplitButton", "MenuItem"} and node.name and node.name.strip():
+                        btn_list.append(node)
+        btn_cache[handle] = btn_list
+        # Snapshot visible child HWND set + nodes for fast Win32 scroll refreshes.
+        try:
+            snap_cache = getattr(self, "_last_win32_snapshot", None)
+            if snap_cache is None:
+                snap_cache = {}
+                self._last_win32_snapshot = snap_cache
+            vis_hwnds = self._visible_child_hwnd_set(handle)
+            if vis_hwnds:
+                snap_cache[handle] = (vis_hwnds, list(nodes))
+        except Exception:
+            pass
         uia_logger.debug("uia descendants({}) -> {} nodes", handle, len(nodes))
         return nodes
+
+    @staticmethod
+    def _visible_child_hwnd_set(handle: int) -> frozenset[int]:
+        try:
+            import win32gui
+
+            if not win32gui.IsWindow(int(handle)):
+                return frozenset()
+            found: list[int] = []
+
+            def _cb(child: int, _: Any) -> bool:
+                try:
+                    if win32gui.IsWindowVisible(child):
+                        found.append(child)
+                except Exception:
+                    pass
+                return True
+
+            win32gui.EnumChildWindows(int(handle), _cb, None)
+            return frozenset(found)
+        except Exception:
+            return frozenset()
+
+    def refresh_win32_nodes(self, handle: int) -> list[UiaNode] | None:
+        """Ultra-fast (~6 ms) live Win32 geometry/value/enabled refresh after scroll.
+
+        Valid ONLY when the attached window is a native Win32/WinForms form whose
+        exact set of visible child HWNDs is unchanged since the last full UIA
+        ``descendants()`` walk. Refreshes every node's live screen ``rect``
+        (``GetWindowRect``), ``enabled`` (``IsWindowEnabled``), ``value``
+        (``WM_GETTEXT`` / ``CB_GETCURSEL``), and updates ``_bbox_node_cache`` /
+        ``_button_cache``. Returns ``None`` whenever any modal/layout change
+        occurred so callers fall back to a full UIA ``descendants()`` walk.
+        """
+        if not self._available:
+            return None
+        snap = getattr(self, "_last_win32_snapshot", {}).get(handle)
+        if snap is None:
+            return None
+        prev_hwnds, prev_nodes = snap
+        cur_hwnds = self._visible_child_hwnd_set(handle)
+        if not cur_hwnds or cur_hwnds != prev_hwnds:
+            return None
+        try:
+            import ctypes
+            import win32gui
+
+            WM_GETTEXT = 0x000D
+            WM_GETTEXTLENGTH = 0x000E
+            bbox_cache = getattr(self, "_bbox_node_cache", None)
+            if bbox_cache is None:
+                bbox_cache = {}
+                self._bbox_node_cache = bbox_cache
+            for k in [k for k in bbox_cache if k[0] == handle]:
+                bbox_cache.pop(k, None)
+            btn_list: list[UiaNode] = []
+            refreshed: list[UiaNode] = []
+
+            for n in prev_nodes:
+                h = n.handle
+                new_rect = n.rect
+                new_enabled = n.enabled
+                new_value = n.value
+                new_options = n.options
+                if h and win32gui.IsWindow(int(h)):
+                    try:
+                        l, t, r, b = win32gui.GetWindowRect(int(h))
+                        new_rect = BBox(int(l), int(t), max(0, int(r - l)), max(0, int(b - t)))
+                    except Exception:
+                        pass
+                    try:
+                        new_enabled = bool(win32gui.IsWindowEnabled(int(h)))
+                    except Exception:
+                        pass
+                    cls_low = (n.class_name or "").lower()
+                    if _is_win32_dtp(cls_low):
+                        new_value = _win32_dtp_text(h)
+                    elif "combobox" in cls_low:
+                        new_value = _win32_combo_current_text(h)
+                        new_options = _win32_combo_options(h)
+                    elif "richedit" in cls_low or ("edit" in cls_low):
+                        tlen = _send_message_w(int(h), WM_GETTEXTLENGTH, 0, 0)
+                        if 0 <= tlen <= 65536:
+                            buf = ctypes.create_unicode_buffer(tlen + 2)
+                            _send_message_w(int(h), WM_GETTEXT, tlen + 2, buf)
+                            new_value = buf.value
+                node = UiaNode(
+                    name=n.name,
+                    control_type=n.control_type,
+                    automation_id=n.automation_id,
+                    class_name=n.class_name,
+                    handle=h,
+                    rect=new_rect,
+                    value=new_value,
+                    enabled=new_enabled,
+                    visible=n.visible,
+                    password=n.password,
+                    options=list(new_options),
+                    type_override=n.type_override,
+                    framework_id=n.framework_id,
+                    is_keyboard_focusable=n.is_keyboard_focusable,
+                    patterns=list(n.patterns),
+                    parent=n.parent,
+                    children=list(n.children),
+                )
+                refreshed.append(node)
+                if node.rect is not None and node.rect.width > 0 and node.rect.height > 0:
+                    if node.control_type in _VALUE_CONTROL_TYPES or _is_win32_dtp(node.class_name):
+                        bbox_cache[(handle, (node.rect.x, node.rect.y, node.rect.width, node.rect.height))] = node
+                    if node.control_type in {"Button", "SplitButton", "MenuItem"} and node.name and node.name.strip():
+                        btn_list.append(node)
+            btn_cache = getattr(self, "_button_cache", None)
+            if btn_cache is not None:
+                btn_cache[handle] = btn_list
+            self._last_win32_snapshot[handle] = (cur_hwnds, refreshed)
+            return refreshed
+        except Exception as exc:
+            logger.debug("refresh_win32_nodes({}) failed: {}", handle, exc)
+            return None
 
     def editable_fields(self, handle: int, nodes: list[UiaNode] | None = None) -> list[UiaNode]:
         """Editable form widgets under ``handle``, in reading order.
@@ -800,6 +1199,61 @@ class UiaBackend:
         """
         if not self._available or bbox is None:
             return None
+
+        # O(1) fast path for cached native Win32/WinForms controls (eliminates
+        # 100+ redundant full-tree COM walks per 38-field record).
+        rkey = (handle, (bbox.x, bbox.y, bbox.width, bbox.height))
+        cached_node = getattr(self, "_bbox_node_cache", {}).get(rkey)
+        ctrl_h: int | None = None
+        cls_low = ""
+        if cached_node is not None and cached_node.handle and _is_valid_win32_window(cached_node.handle):
+            ctrl_h = int(cached_node.handle)
+            cls_low = (cached_node.class_name or "").lower()
+        elif _is_valid_win32_window(handle):
+            # Cache miss (e.g. immediately after focus recovery or scroll):
+            # resolve the exact child control HWND at bbox.center in < 1 ms so
+            # an open ComboBox popup never leaks unselected items via _collect_texts.
+            try:
+                import win32gui
+
+                cx, cy = bbox.center
+                hits: list[tuple[int, int, str]] = []
+
+                def _hit_cb(c: int, _: Any) -> bool:
+                    try:
+                        if not win32gui.IsWindowVisible(c):
+                            return True
+                        cl = (win32gui.GetClassName(c) or "").lower()
+                        if not (
+                            "combobox" in cl
+                            or ("edit" in cl and "richedit" not in cl)
+                            or _is_win32_dtp(cl)
+                        ):
+                            return True
+                        l, t, r, b = win32gui.GetWindowRect(c)
+                        if l <= cx < r and t <= cy < b:
+                            hits.append(((r - l) * (b - t), int(c), cl))
+                    except Exception:
+                        pass
+                    return True
+
+                win32gui.EnumChildWindows(int(handle), _hit_cb, None)
+                if hits:
+                    hits.sort(key=lambda item: item[0])
+                    ctrl_h, cls_low = hits[0][1], hits[0][2]
+            except Exception:
+                pass
+        if ctrl_h:
+            if _is_win32_dtp(cls_low):
+                return _win32_dtp_text(ctrl_h)
+            if "combobox" in cls_low:
+                cb_txt = _win32_combo_current_text(ctrl_h)
+                if cb_txt is not None:
+                    return cb_txt.strip() or None
+            if "edit" in cls_low and "richedit" not in cls_low:
+                edit_txt = _win32_dtp_text(ctrl_h)
+                return edit_txt.strip() if edit_txt else None
+
         window = self._window_for(handle)
         if window is None:
             return None
@@ -818,14 +1272,37 @@ class UiaBackend:
             return (node.value or node.name).strip() or None
         return None
 
-    def _collect_texts(self, info, bbox: BBox, out: list[str], seen: set[str] | None = None) -> None:
+    def _collect_texts(
+        self,
+        info,
+        bbox: BBox,
+        out: list[str],
+        seen: set[str] | None = None,
+        depth: int = 0,
+        visited: set[tuple[Any, ...]] | None = None,
+    ) -> None:
         """Depth-first: append the display text of editable controls in ``bbox``.
 
         ``seen`` de-duplicates identical text so a ComboBox and its inner Edit
-        (which often report the same selection) appear only once.
+        (which often report the same selection) appear only once. Bounded by
+        ``depth <= 24`` and ``visited`` runtime-id/handle tracking so cyclic
+        Win32/UIA subtrees (e.g. open ComboLBox popups) never recurse infinitely.
         """
+        if depth > 24 or len(out) >= 12:
+            return
         if seen is None:
             seen = set()
+        if visited is None:
+            visited = set()
+        try:
+            rid = getattr(info, "runtime_id", None)
+            key = ("rid", tuple(rid)) if rid else ("h", getattr(info, "handle", None), getattr(info, "control_type", None))
+            if key[1] is not None:
+                if key in visited:
+                    return
+                visited.add(key)
+        except Exception:
+            pass
         box: BBox | None = None
         try:
             rect = info.rectangle
@@ -840,12 +1317,16 @@ class UiaBackend:
                 ctype = info.control_type or ""
             except Exception:
                 ctype = ""
-            if ctype in _VALUE_CONTROL_TYPES:
+            try:
+                cname = info.class_name or ""
+            except Exception:
+                cname = ""
+            if ctype in _VALUE_CONTROL_TYPES or _is_win32_dtp(cname):
                 text = self._control_display_text(info)
                 if text and text not in seen:
                     seen.add(text)
                     out.append(text)
-        if len(out) >= 12:
+        if len(out) >= 12 or depth >= 24:
             return
         try:
             children = info.children()
@@ -855,7 +1336,7 @@ class UiaBackend:
             if len(out) >= 12:
                 return
             try:
-                self._collect_texts(child, bbox, out, seen)
+                self._collect_texts(child, bbox, out, seen, depth + 1, visited)
             except Exception:
                 continue
 
@@ -894,7 +1375,11 @@ class UiaBackend:
                 ctype = child.control_type or ""
             except Exception:
                 ctype = ""
-            if ctype in _VALUE_CONTROL_TYPES:
+            try:
+                cname = child.class_name or ""
+            except Exception:
+                cname = ""
+            if ctype in _VALUE_CONTROL_TYPES or _is_win32_dtp(cname):
                 return self._flatten(child)
         return best
 
@@ -903,13 +1388,37 @@ class UiaBackend:
         """Display text of one UIA element.
 
         ValuePattern text is authoritative (it is the control's actual value).
-        Chromium/Electron exposes the ADJACENT FIELD LABELS as the element
-        name (e.g. ``"Gender Marital Status"``) instead of the selected item,
-        so the name is only trusted as a selected-item fallback for combo-ish
-        controls when it is a single short token AND the element is not
-        browser-hosed - never for Edit/Spinner (whose name is always the
-        label) and never for multi-token label noise.
+        For native Win32/WinForms ``ComboBox`` and ``SysDateTimePick32`` controls
+        whose UIA ValuePattern is absent or empty, reads the live Win32 control
+        state directly via ``CB_GETCURSEL``/``CB_GETLBTEXT`` or ``GetWindowText``
+        so unselected combos return ``""`` (never their field label) and date
+        pickers return their formatted date string.
         """
+        try:
+            ctype = info.control_type or ""
+        except Exception:
+            ctype = ""
+        try:
+            cname = info.class_name or ""
+        except Exception:
+            cname = ""
+        try:
+            ctrl_hwnd = info.handle
+        except Exception:
+            ctrl_hwnd = None
+
+        # Native WinForms DateTimePicker (SysDateTimePick32)
+        if _is_win32_dtp(cname) and ctrl_hwnd:
+            dtp_text = _win32_dtp_text(ctrl_hwnd)
+            if dtp_text:
+                return dtp_text
+
+        # Native Win32/WinForms ComboBox: authoritative selection read-back
+        if ctrl_hwnd and "combobox" in cname.lower():
+            cb_text = _win32_combo_current_text(ctrl_hwnd)
+            if cb_text is not None:
+                return cb_text.strip()
+
         value = ""
         try:
             if hasattr(info, "value_pattern"):  # test doubles / fakes
@@ -925,10 +1434,6 @@ class UiaBackend:
         text = value.strip()
         if text:
             return text
-        try:
-            ctype = info.control_type or ""
-        except Exception:
-            ctype = ""
         try:
             name = (info.name or "").strip()
         except Exception:
@@ -997,25 +1502,136 @@ class UiaBackend:
                     ctype = child.control_type or ""
                 except Exception:
                     ctype = ""
-                if ctype in _VALUE_CONTROL_TYPES:
+                try:
+                    cname = child.class_name or ""
+                except Exception:
+                    cname = ""
+                if ctype in _VALUE_CONTROL_TYPES or _is_win32_dtp(cname):
                     best = child
             deeper = self._deepest_value_info(child, x, y, _depth + 1)
             if deeper is not None:
                 best = deeper
         return best
 
+    def invalidate_control_cache(self) -> None:
+        """Drop cached live control references after scrolling or layout change."""
+        cache = getattr(self, "_value_info_cache", None)
+        if cache is not None:
+            cache.clear()
+        bcache = getattr(self, "_bbox_node_cache", None)
+        if bcache is not None:
+            bcache.clear()
+
     def set_control_value(self, handle: int, bbox: BBox, value: str) -> bool:
         """Write ``value`` straight into the control under ``bbox`` via UIA
-        ``ValuePattern.SetValue`` - no focus change, no keystrokes, no
-        clipboard (a few ms instead of per-character typing).
+        ``ValuePattern.SetValue`` (or direct Win32 segment messages for native
+        ``SysDateTimePick32`` date pickers) - no focus theft, no clipboard.
 
-        Returns True when the write was applied, False when UIA is
-        unavailable, no value-bearing element sits under the box, the control
-        exposes no Value pattern, or it is read-only (callers then fall back
-        to click + type).
+        Reuses a cached control reference for ``(handle, bbox)`` while valid,
+        and automatically refreshes if stale. Case-insensitively skips writes
+        when the control already holds the expected value (MPF v7.3 auto-
+        uppercases textboxes).
         """
         if not self._available or bbox is None:
             return False
+        cache: dict = getattr(self, "_value_info_cache", None)
+        if cache is None:
+            cache = {}
+            self._value_info_cache = cache
+        cache_key = (handle, (bbox.x, bbox.y, bbox.width, bbox.height))
+
+        def _try_win32_dtp(ctrl_hwnd: int | None, cls_name: str) -> bool | None:
+            if not ctrl_hwnd or not _is_win32_dtp(cls_name) or not _is_valid_win32_window(ctrl_hwnd):
+                return None
+            try:
+                from atlas.act.verify import date_tokens, dates_match
+
+                cur = _win32_dtp_text(ctrl_hwnd)
+                if cur and dates_match(cur, str(value)):
+                    return True
+                toks = date_tokens(str(value))
+                if toks is None:
+                    return False
+                day, month, year = toks
+                if not _win32_dtp_set_date(ctrl_hwnd, day, month, year):
+                    return False
+                after = _win32_dtp_text(ctrl_hwnd)
+                return bool(after and dates_match(after, str(value)))
+            except Exception as exc:
+                logger.debug("set_control_value win32 dtp failed: {}", exc)
+                return False
+
+        # O(1) cached Win32 DateTimePicker & Edit fast paths
+        cached_node = getattr(self, "_bbox_node_cache", {}).get(cache_key)
+        if cached_node is not None and _is_win32_dtp(cached_node.class_name):
+            dtp_res = _try_win32_dtp(cached_node.handle, cached_node.class_name)
+            if dtp_res is not None:
+                return dtp_res
+        if (
+            cached_node is not None
+            and cached_node.handle
+            and "edit" in (cached_node.class_name or "").lower()
+            and "richedit" not in (cached_node.class_name or "").lower()
+            and _is_valid_win32_window(cached_node.handle)
+        ):
+            try:
+                import ctypes
+                import win32con
+                import win32gui
+
+                eh = int(cached_node.handle)
+                style = win32gui.GetWindowLong(eh, win32con.GWL_STYLE)
+                is_readonly = bool(style & 0x0800)  # ES_READONLY
+                if not win32gui.IsWindowEnabled(eh) or is_readonly:
+                    return False
+                cur = _win32_dtp_text(eh)
+                if cur is not None and cur.strip().lower() == str(value).strip().lower():
+                    return True
+                WM_SETTEXT = 0x000C
+                buf = ctypes.create_unicode_buffer(str(value))
+                res = _send_message_w(eh, WM_SETTEXT, 0, buf)
+                if res:
+                    return True
+            except Exception as exc:
+                logger.debug("win32 edit WM_SETTEXT failed: {}", exc)
+
+        def _write_with_info(info_obj: Any) -> bool | None:
+            try:
+                cls_name = getattr(info_obj, "class_name", "") or ""
+                ctrl_hwnd = getattr(info_obj, "handle", None)
+            except Exception:
+                cls_name, ctrl_hwnd = "", None
+            if _is_win32_dtp(cls_name) and ctrl_hwnd:
+                dtp_out = _try_win32_dtp(ctrl_hwnd, cls_name)
+                if dtp_out is not None:
+                    return dtp_out
+            iface = self._element_value_iface(info_obj)
+            if iface is None:
+                return None
+            try:
+                if iface.CurrentIsReadOnly:
+                    return False
+                current = None
+                try:
+                    current = iface.CurrentValue
+                except Exception:
+                    current = None
+                if current is not None and str(current).strip().lower() == str(value).strip().lower():
+                    return True
+                iface.SetValue(str(value))
+                return True
+            except Exception as exc:
+                logger.debug("set_control_value failed: {}", exc)
+                return None
+
+        # Fast path: reuse live cached element reference if still valid.
+        cached_info = cache.get(cache_key)
+        if cached_info is not None:
+            outcome = _write_with_info(cached_info)
+            if outcome is not None:
+                return outcome
+            cache.pop(cache_key, None)
+
         window = self._window_for(handle)
         if window is None:
             return False
@@ -1027,28 +1643,11 @@ class UiaBackend:
         info = self._deepest_value_info(root, *bbox.center)
         if info is None:
             return False
-        iface = self._element_value_iface(info)
-        if iface is None:
-            return False
-        try:
-            if iface.CurrentIsReadOnly:
-                return False
-            current = None
-            try:
-                current = iface.CurrentValue
-            except Exception:
-                current = None
-            if current is not None and str(current) == str(value):
-                # No-op: the control already holds the target value (e.g. a
-                # Sub Caste / Nakshatra field that was NOT actually reset).
-                # Skip the write entirely - avoids focus flicker and any
-                # server-side reformat on an identical write.
-                return True
-            iface.SetValue(str(value))
+        outcome = _write_with_info(info)
+        if outcome is True:
+            cache[cache_key] = info
             return True
-        except Exception as exc:
-            logger.debug("set_control_value failed: {}", exc)
-            return False
+        return False
 
     # -- direct selection (SelectionItem / ExpandCollapse) ---------------------
 
@@ -1206,22 +1805,33 @@ class UiaBackend:
     def _option_key(self, handle: int, bbox: BBox) -> tuple[int, tuple[int, int, int, int]]:
         return (handle, (bbox.x, bbox.y, bbox.width, bbox.height))
 
-    def cached_options(self, handle: int, bbox: BBox) -> list[str] | None:
+    def cached_options(self, handle: int, bbox: BBox, ttl: float | None = None) -> list[str] | None:
         """Fresh cached option list for the field at ``bbox``, or None."""
         key = self._option_key(handle, bbox)
         entry = self._option_cache.get(key)
         if entry is None:
             return None
         ts, options = entry
-        if time.monotonic() - ts > _OPTION_CACHE_TTL:
+        max_age = _OPTION_CACHE_TTL if ttl is None else float(ttl)
+        if time.monotonic() - ts > max_age:
             return None
-        return options
+        return list(options)
 
     def remember_options(self, handle: int, bbox: BBox, options: list[str]) -> None:
         """Store the option list read for the field so later selections on the
-        same field (and the field map builder) reuse it without re-opening the
-        dropdown (the 1.7-2.0 s per-field penalty being eliminated)."""
+        same field (and the field map builder) reuse it without re-opening."""
         self._option_cache[self._option_key(handle, bbox)] = (time.monotonic(), list(options))
+
+    def invalidate_options(self, handle: int | None = None, bbox: BBox | None = None) -> None:
+        """Invalidate cached dropdown options when parent values or form state change."""
+        if handle is None:
+            self._option_cache.clear()
+            return
+        if bbox is not None:
+            self._option_cache.pop(self._option_key(handle, bbox), None)
+            return
+        for k in [k for k in self._option_cache if k[0] == handle]:
+            self._option_cache.pop(k, None)
 
     def select_option(self, handle: int, bbox: BBox, value: str, declared: list[str] | None = None) -> bool:
         """Select ``value`` in the dropdown / listbox under ``bbox`` directly.
@@ -1239,6 +1849,32 @@ class UiaBackend:
         """
         if not self._available or bbox is None:
             return False
+        value_str = str(value or "").strip()
+        if not value_str:
+            return False
+
+        # O(1) cached Win32 ComboBox fast path (zero tree walk!)
+        rkey = (handle, (bbox.x, bbox.y, bbox.width, bbox.height))
+        cached_node = getattr(self, "_bbox_node_cache", {}).get(rkey)
+        if (
+            cached_node is not None
+            and cached_node.handle
+            and "combobox" in (cached_node.class_name or "").lower()
+            and _is_valid_win32_window(cached_node.handle)
+        ):
+            ok, opts = _win32_combo_select(cached_node.handle, value_str)
+            if opts:
+                self.remember_options(handle, bbox, opts)
+            if ok:
+                return True
+            if opts:
+                logger.debug(
+                    "win32 combo exact match absent for value={!r} ({} items)",
+                    value_str,
+                    len(opts),
+                )
+                return False
+
         window = self._window_for(handle)
         if window is None:
             return False
@@ -1247,16 +1883,37 @@ class UiaBackend:
         except Exception as exc:
             logger.debug("select_option: no root info: {}", exc)
             return False
-        value_str = str(value or "").strip()
-        if not value_str:
-            return False
+
+        # 0) Native Win32/WinForms ComboBox fast path: reads full item list via
+        #    CB_GETLBTEXT, selects exact normalized match via CB_SETCURSEL, and
+        #    notifies parent via WM_COMMAND(CBN_SELCHANGE) so dependent combos
+        #    (e.g. Sub Cast By Cast) populate immediately without opening popups.
+        target = self._deepest_selection_info(root, *bbox.center) or root
+        try:
+            t_cls = (getattr(target, "class_name", "") or "").lower()
+            t_hwnd = getattr(target, "handle", None)
+        except Exception:
+            t_cls, t_hwnd = "", None
+        if t_hwnd and "combobox" in t_cls:
+            ok, opts = _win32_combo_select(t_hwnd, value_str)
+            if opts:
+                self.remember_options(handle, bbox, opts)
+            if ok:
+                return True
+            if opts:
+                # Native combo had an authoritative item list and exact value was absent.
+                logger.debug(
+                    "win32 combo exact match absent for value={!r} ({} items)",
+                    value_str,
+                    len(opts),
+                )
+                return False
 
         # 1) Direct select the live item under the box (already-open list,
         #    native combos whose list is a sibling). Prefer the deepest
         #    selection-capable element under the point; fall back to the root
         #    of the whole window subtree when nothing specific is found so
         #    items hanging off a popup still match.
-        target = self._deepest_selection_info(root, *bbox.center) or root
         if self._select_item_by_name(target, value_str):
             self._cache_from_target(handle, bbox, target)
             return True
@@ -1286,6 +1943,80 @@ class UiaBackend:
         """
         if not self._available or field_bbox is None:
             return None
+        # O(1) read-only fast path for native Win32/WinForms ComboBox:
+        # 1) If CB_GETDROPPEDSTATE == 0 (popup closed), return None immediately.
+        # 2) If popup IS open (ComboLBox visible), inspect ONLY the currently
+        #    visible rows via GetComboBoxInfo + LB_GETTOPINDEX + LB_GETITEMHEIGHT
+        #    (< 1 ms, zero COM tree walk, zero state mutation!).
+        rkey = (handle, (field_bbox.x, field_bbox.y, field_bbox.width, field_bbox.height))
+        cached_node = getattr(self, "_bbox_node_cache", {}).get(rkey)
+        if (
+            cached_node is not None
+            and cached_node.handle
+            and "combobox" in (cached_node.class_name or "").lower()
+            and _is_valid_win32_window(cached_node.handle)
+        ):
+            combo_h = int(cached_node.handle)
+            CB_GETDROPPEDSTATE = 0x0157
+            if _send_message_w(combo_h, CB_GETDROPPEDSTATE, 0, 0) == 0:
+                return None
+            try:
+                import ctypes
+                import win32gui
+                from atlas.act.controls import exact_option_match
+
+                class _CBI(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", ctypes.c_uint),
+                        ("rcItem", ctypes.c_long * 4),
+                        ("rcButton", ctypes.c_long * 4),
+                        ("stateButton", ctypes.c_uint),
+                        ("hwndCombo", ctypes.c_void_p),
+                        ("hwndItem", ctypes.c_void_p),
+                        ("hwndList", ctypes.c_void_p),
+                    ]
+
+                cbi = _CBI()
+                cbi.cbSize = ctypes.sizeof(_CBI)
+                if ctypes.windll.user32.GetComboBoxInfo(combo_h, ctypes.byref(cbi)):
+                    lh = int(cbi.hwndList or 0)
+                    if lh and win32gui.IsWindowVisible(lh):
+                        _, _, cw, ch = win32gui.GetClientRect(lh)
+                        cl, ct = win32gui.ClientToScreen(lh, (0, 0))
+                        top_idx = int(_send_message_w(lh, 0x018E, 0, 0))  # LB_GETTOPINDEX
+                        item_h = int(_send_message_w(lh, 0x01A1, 0, 0)) or 15  # LB_GETITEMHEIGHT
+                        all_opts = _win32_combo_options(combo_h)
+                        # Account for mixed DPI scaling (e.g. DPI-aware Python at 125%
+                        # inspecting a 96-DPI WinForms ComboLBox where ch is physical
+                        # pixels while LB_GETITEMHEIGHT reports 96-DPI logical pixels).
+                        scale = 1.0
+                        try:
+                            win_dpi = int(ctypes.windll.user32.GetDpiForWindow(lh)) or 96
+                            # Monitor physical DPI via MonitorFromWindow + GetDpiForMonitor
+                            hmon = ctypes.windll.user32.MonitorFromWindow(lh, 2)
+                            dx, dy = ctypes.c_uint(96), ctypes.c_uint(96)
+                            if ctypes.windll.shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                                mon_dpi = int(dy.value) or 96
+                                if mon_dpi > 0 and win_dpi > 0:
+                                    scale = mon_dpi / float(win_dpi)
+                        except Exception:
+                            scale = 1.0
+                        phys_item_h = max(4.0, float(item_h) * scale)
+                        vis_count = max(1, int(round(ch / phys_item_h)))
+                        if all_opts:
+                            vis_count = min(len(all_opts), vis_count)
+                        row_h = ch / float(max(1, vis_count))
+                        for off in range(vis_count):
+                            idx = top_idx + off
+                            if 0 <= idx < len(all_opts) and exact_option_match(all_opts[idx], value):
+                                row_top = ct + int(round(off * row_h))
+                                row_bot = min(ct + ch, ct + int(round((off + 1) * row_h)))
+                                row_w = max(20, cw - 22)
+                                return BBox(int(cl + 2), int(row_top), int(row_w), max(4, int(row_bot - row_top)))
+                        # Popup is open and we inspected all visible rows: not visible yet.
+                        return None
+            except Exception:
+                pass
         window = self._window_for(handle)
         if window is None:
             return None
@@ -1317,6 +2048,18 @@ class UiaBackend:
         """
         if not self._available or bbox is None or not str(value or "").strip():
             return None
+        # O(1) authoritative check for native Win32/WinForms ComboBox popup state.
+        rkey = (handle, (bbox.x, bbox.y, bbox.width, bbox.height))
+        cached_node = getattr(self, "_bbox_node_cache", {}).get(rkey)
+        if (
+            cached_node is not None
+            and cached_node.handle
+            and "combobox" in (cached_node.class_name or "").lower()
+            and _is_valid_win32_window(cached_node.handle)
+        ):
+            CB_GETDROPPEDSTATE = 0x0157
+            dropped = _send_message_w(int(cached_node.handle), CB_GETDROPPEDSTATE, 0, 0)
+            return dropped == 0
         window = self._window_for(handle)
         if window is None:
             return None
@@ -1423,6 +2166,236 @@ class UiaBackend:
                 iface.Collapse()
             except Exception:
                 pass
+
+    def find_button_rect(self, handle: int, labels: tuple[str, ...]) -> BBox | None:
+        """Read-only lookup of a visible enabled button's live screen BBox (< 2 ms).
+
+        Never invokes or mutates the button — returns its screen rectangle so
+        Mouse+Keyboard-First mode can move the mouse and issue a real click.
+        """
+        if not self._available:
+            return None
+        wanted = {lbl.strip().lower() for lbl in labels if lbl and lbl.strip()}
+        if not wanted:
+            return None
+        try:
+            import win32gui
+
+            if win32gui.IsWindow(int(handle)):
+                found: list[BBox] = []
+                seen_buttons = 0
+
+                def _cb(child: int, _extra: Any) -> bool:
+                    nonlocal seen_buttons
+                    try:
+                        cls = (win32gui.GetClassName(child) or "").lower()
+                        if "button" not in cls:
+                            return True
+                        seen_buttons += 1
+                        if not win32gui.IsWindowVisible(child) or not win32gui.IsWindowEnabled(child):
+                            return True
+                        txt = (_win32_dtp_text(child) or win32gui.GetWindowText(child) or "").strip().lower()
+                        if txt in wanted:
+                            l, t, r, b = win32gui.GetWindowRect(child)
+                            if r > l and b > t:
+                                found.append(BBox(int(l), int(t), int(r - l), int(b - t)))
+                                return False
+                    except Exception:
+                        pass
+                    return True
+
+                try:
+                    win32gui.EnumChildWindows(int(handle), _cb, None)
+                except Exception:
+                    pass
+                if found:
+                    return found[0]
+                if seen_buttons > 0:
+                    return None
+        except Exception:
+            pass
+        try:
+            for btn in self.buttons(handle):
+                name = (btn.name or "").strip().lower()
+                if name in wanted and btn.enabled and btn.rect is not None:
+                    return btn.rect
+        except Exception:
+            pass
+        return None
+
+    def open_combo_popup_rect(self, handle: int, bbox: BBox) -> BBox | None:
+        """Read-only screen BBox of an open Win32 ComboLBox popup for the combo at ``bbox``."""
+        if not self._available or bbox is None:
+            return None
+        try:
+            import ctypes
+            import win32gui
+
+            node = self._cached_node_at(handle, bbox)
+            combo_h = int(node.handle) if (node is not None and node.handle) else 0
+            if not combo_h:
+                cx, cy = bbox.center
+                hits: list[int] = []
+
+                def _cb(c: int, _: Any) -> bool:
+                    try:
+                        if "combobox" in (win32gui.GetClassName(c) or "").lower() and win32gui.IsWindowVisible(c):
+                            l, t, r, b = win32gui.GetWindowRect(c)
+                            if l <= cx < r and t <= cy < b:
+                                hits.append(int(c))
+                                return False
+                    except Exception:
+                        pass
+                    return True
+
+                win32gui.EnumChildWindows(int(handle), _cb, None)
+                combo_h = hits[0] if hits else 0
+            if not combo_h:
+                return None
+
+            class _COMBOBOXINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", ctypes.c_uint),
+                    ("rcItem", ctypes.c_long * 4),
+                    ("rcButton", ctypes.c_long * 4),
+                    ("stateButton", ctypes.c_uint),
+                    ("hwndCombo", ctypes.c_void_p),
+                    ("hwndItem", ctypes.c_void_p),
+                    ("hwndList", ctypes.c_void_p),
+                ]
+
+            cbi = _COMBOBOXINFO()
+            cbi.cbSize = ctypes.sizeof(_COMBOBOXINFO)
+            if not ctypes.windll.user32.GetComboBoxInfo(combo_h, ctypes.byref(cbi)):
+                return None
+            lh = int(cbi.hwndList or 0)
+            if lh and win32gui.IsWindowVisible(lh):
+                l, t, r, b = win32gui.GetWindowRect(lh)
+                if r > l and b > t:
+                    return BBox(int(l), int(t), int(r - l), int(b - t))
+        except Exception:
+            pass
+        return None
+
+    def invoke_button(self, handle: int, labels: tuple[str, ...]) -> bool:
+        """Click/invoke a matching button under ``handle`` via UIA/Win32 ``BM_CLICK``.
+
+        Checks native Win32 child button HWNDs via ``EnumChildWindows`` first
+        (< 2 ms, zero full UIA tree walk!) so delayed modals (e.g. ``Yes``,
+        ``Load Another Form``) are detected and clicked immediately without
+        racing a 3-second UIA scan; falls back to UIA ``buttons()`` for
+        windowless/WPF/Chromium controls.
+        """
+        if not self._available:
+            return False
+        wanted = {lbl.strip().lower() for lbl in labels if lbl and lbl.strip()}
+        if not wanted:
+            return False
+        # Fast Win32 child-HWND path (< 2 ms)
+        try:
+            import win32gui
+
+            if win32gui.IsWindow(int(handle)):
+                matched_hwnd: list[int] = []
+                seen_win32_buttons = 0
+
+                def _cb(child: int, _extra: Any) -> bool:
+                    nonlocal seen_win32_buttons
+                    try:
+                        cls = (win32gui.GetClassName(child) or "").lower()
+                        if "button" not in cls:
+                            return True
+                        seen_win32_buttons += 1
+                        if not win32gui.IsWindowVisible(child) or not win32gui.IsWindowEnabled(child):
+                            return True
+                        txt = (_win32_dtp_text(child) or win32gui.GetWindowText(child) or "").strip().lower()
+                        if txt in wanted:
+                            matched_hwnd.append(child)
+                            return False
+                    except Exception:
+                        pass
+                    return True
+
+                try:
+                    win32gui.EnumChildWindows(int(handle), _cb, None)
+                except Exception:
+                    pass
+                if matched_hwnd and _win32_button_click(matched_hwnd[0]):
+                    return True
+                if seen_win32_buttons > 0:
+                    # Native Win32/WinForms window with real button HWNDs: if the
+                    # target button isn't visible yet, return immediately (< 2 ms)
+                    # so callers can poll cleanly without a 3s COM descendants walk.
+                    return False
+        except Exception:
+            pass
+        try:
+            for btn in self.buttons(handle):
+                name = (btn.name or "").strip().lower()
+                if name in wanted and btn.enabled:
+                    if btn.handle and _win32_button_click(btn.handle):
+                        return True
+        except Exception as exc:
+            logger.debug("invoke_button({}) failed: {}", handle, exc)
+        return False
+
+    def invoke_button_at(self, handle: int, bbox: BBox) -> bool:
+        """Invoke a cached native Win32 button under ``bbox`` via ``BM_CLICK``.
+
+        Checks only the button cache populated by ``descendants()`` so clicking
+        normal form fields (Edit/ComboBox/DateTimePicker) incurs zero UIA scans.
+        """
+        if not self._available or bbox is None:
+            return False
+        cached_buttons = getattr(self, "_button_cache", {}).get(handle) or []
+        for btn in cached_buttons:
+            if btn.rect is not None and btn.enabled and _intersects(btn.rect, bbox, margin=4):
+                if btn.handle and _win32_button_click(btn.handle):
+                    return True
+        return False
+
+    def visible_text_blob(self, handle: int) -> str:
+        """Lowercased concatenation of visible static text / button names under ``handle``."""
+        if not self._available:
+            return ""
+        # Fast Win32 child-HWND text scan (< 2 ms vs 3,000 ms COM descendants walk)
+        try:
+            import win32gui
+
+            if win32gui.IsWindow(int(handle)):
+                win_parts: list[str] = []
+
+                def _txt_cb(child: int, _extra: Any) -> bool:
+                    try:
+                        if not win32gui.IsWindowVisible(child):
+                            return True
+                        cls = (win32gui.GetClassName(child) or "").lower()
+                        if any(tok in cls for tok in ("static", "button", "label")):
+                            txt = (_win32_dtp_text(child) or win32gui.GetWindowText(child) or "").strip()
+                            if txt:
+                                win_parts.append(txt)
+                    except Exception:
+                        pass
+                    return True
+
+                try:
+                    win32gui.EnumChildWindows(int(handle), _txt_cb, None)
+                except Exception:
+                    pass
+                if win_parts:
+                    return " ".join(win_parts).lower()
+        except Exception:
+            pass
+        try:
+            nodes = self.descendants(handle)
+            parts: list[str] = []
+            for n in nodes:
+                if n.control_type in {"Text", "Static", "Button", "Window", "Pane"} and n.name:
+                    if n.rect is None or (n.rect.width > 0 and n.rect.height > 0):
+                        parts.append(n.name.strip())
+            return " ".join(parts).lower()
+        except Exception:
+            return ""
 
     def buttons(self, handle: int, nodes: list[UiaNode] | None = None) -> list[UiaNode]:
         """Button-like controls under ``handle``."""
@@ -1564,17 +2537,19 @@ class UiaBackend:
         except Exception as exc:
             logger.debug("scroll container discovery failed: {}", exc)
 
-        # Chrome-hosted content (the MPF app) exposes no ScrollPattern and no
-        # ScrollBar, so the walk above finds nothing. Fall back to content
-        # overflow: any container-ish node whose descendants extend below its
-        # clip rect is a scrollable panel. Merge with anything already found.
-        try:
-            tree = self.dump_tree(handle)
-            if isinstance(tree, dict) and "error" not in tree:
-                overflow = discover_overflow_containers(tree, client_rect)
-                found = self._merge_containers(found, overflow)
-        except Exception as exc:
-            logger.debug("overflow container discovery failed: {}", exc)
+        # Chrome-hosted content (the MPF web app) exposes no ScrollPattern and
+        # no ScrollBar, so the walk above finds nothing. Only pay the expensive
+        # full ``dump_tree`` walk when native ScrollPattern/ScrollBar discovery
+        # found fewer than 2 real scrollable containers.
+        pattern_backed = sum(1 for c in found if c.has_scroll_pattern)
+        if pattern_backed < 2:
+            try:
+                tree = self.dump_tree(handle)
+                if isinstance(tree, dict) and "error" not in tree:
+                    overflow = discover_overflow_containers(tree, client_rect)
+                    found = self._merge_containers(found, overflow)
+            except Exception as exc:
+                logger.debug("overflow container discovery failed: {}", exc)
         self._scroll_container_cache[cache_key] = (time.time(), found)
         if len(self._scroll_container_cache) > 16:
             oldest = min(self._scroll_container_cache, key=lambda k: self._scroll_container_cache[k][0])
@@ -1617,10 +2592,19 @@ class UiaBackend:
         client_rect: tuple[int, int, int, int] | None,
     ) -> ScrollContainer | None:
         """Build a ScrollContainer for a UIA element if it can scroll vertically."""
-        node = self._flatten(info)
-        if node is None or node.rect is None:
+        # Fast pre-filter before calling _flatten(): skips ~95% of leaf widgets
+        # (Text, Button, ComboBox, Static, ScrollBar) without extra COM queries.
+        try:
+            ctype = info.control_type or ""
+        except Exception:
+            ctype = ""
+        if ctype in {"Text", "Static", "Button", "SplitButton", "ComboBox", "CheckBox", "RadioButton", "ScrollBar", "Image", "MenuItem", "TitleBar"}:
             return None
-        box = node.rect
+        try:
+            r = info.rectangle
+            box = BBox(int(r.left), int(r.top), max(0, int(r.right - r.left)), max(0, int(r.bottom - r.top)))
+        except Exception:
+            return None
         if box.width < _MIN_SCROLL_CONTAINER_W or box.height < _MIN_SCROLL_CONTAINER_H:
             return None
         if client_rect is not None:
@@ -1628,9 +2612,16 @@ class UiaBackend:
             if box.right <= left or box.left >= right or box.bottom <= top or box.top >= bottom:
                 return None
         pattern = self._scroll_pattern(info)
-        has_scrollbar = self._has_vertical_scrollbar(info)
-        class_hint = any(h in (node.class_name or "").lower() for h in _SCROLL_CLASS_HINTS)
+        has_scrollbar = self._has_vertical_scrollbar(info) if pattern is None else False
+        try:
+            cname = info.class_name or ""
+        except Exception:
+            cname = ""
+        class_hint = any(h in cname.lower() for h in _SCROLL_CLASS_HINTS)
         if pattern is None and not has_scrollbar and not class_hint:
+            return None
+        node = self._flatten(info, include_details=False)
+        if node is None or node.rect is None:
             return None
         percent, view = self._scroll_percent(info)
         runtime_id = ()
@@ -1704,7 +2695,7 @@ class UiaBackend:
                     UIAutomationClient.ScrollAmount_NoAmount,
                     UIAutomationClient.ScrollAmount_LargeIncrement,
                 )
-            time.sleep(0.2)
+            time.sleep(0.05)
             return True
         except Exception as exc:
             logger.debug("scroll_container_pattern failed: {}", exc)
@@ -1992,7 +2983,7 @@ class UiaBackend:
             logger.debug("desktop.window({}) failed: {}", handle, exc)
             return None
 
-    def _flatten(self, info) -> UiaNode | None:
+    def _flatten(self, info, include_details: bool = True) -> UiaNode | None:
         try:
             rect = info.rectangle
         except Exception:
@@ -2034,7 +3025,13 @@ class UiaBackend:
         except Exception:
             visible = True
         value: str | None = None
-        if control_type in _VALUE_CONTROL_TYPES:
+        options: list[str] = []
+        if _is_win32_dtp(class_name) and handle:
+            value = _win32_dtp_text(handle)
+        elif handle and "combobox" in class_name.lower():
+            value = _win32_combo_current_text(handle)
+            options = _win32_combo_options(handle)
+        elif control_type in _VALUE_CONTROL_TYPES:
             try:
                 if hasattr(info, "value_pattern"):  # test doubles / fakes
                     value = info.value_pattern().current_value()
@@ -2053,15 +3050,26 @@ class UiaBackend:
         except Exception:
             framework_id = ""
         is_keyboard_focusable = False
-        try:
-            is_keyboard_focusable = bool(info.is_keyboard_focusable)
-        except Exception:
-            is_keyboard_focusable = False
         patterns: list[str] = []
-        try:
-            patterns = self._extract_patterns(info)
-        except Exception:
-            patterns = []
+        children: list[dict[str, Any]] = []
+        if include_details:
+            try:
+                is_keyboard_focusable = bool(info.is_keyboard_focusable)
+            except Exception:
+                is_keyboard_focusable = False
+            try:
+                patterns = self._extract_patterns(info)
+            except Exception:
+                patterns = []
+            try:
+                for child in info.children():
+                    children.append({
+                        "name": getattr(child, "name", "") or "",
+                        "control_type": getattr(child, "control_type", "") or "",
+                        "automation_id": getattr(child, "automation_id", "") or "",
+                    })
+            except Exception:
+                children = []
         parent: dict[str, Any] | None = None
         try:
             parent_info = info.parent
@@ -2073,16 +3081,6 @@ class UiaBackend:
                 }
         except Exception:
             parent = None
-        children: list[dict[str, Any]] = []
-        try:
-            for child in info.children():
-                children.append({
-                    "name": getattr(child, "name", "") or "",
-                    "control_type": getattr(child, "control_type", "") or "",
-                    "automation_id": getattr(child, "automation_id", "") or "",
-                })
-        except Exception:
-            children = []
         return UiaNode(
             name=name,
             control_type=control_type,
@@ -2093,6 +3091,7 @@ class UiaBackend:
             value=value,
             enabled=enabled,
             visible=visible,
+            options=options,
             framework_id=framework_id,
             is_keyboard_focusable=is_keyboard_focusable,
             patterns=patterns,

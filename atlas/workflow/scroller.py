@@ -237,6 +237,7 @@ class PanelScroller:
         dom: Callable[[ScrollContainer, int], bool] | None = None,
         override: Callable[[ScrollContainer, int], bool | None] | None = None,
         settle: tuple[float, float] = (0.3, 0.5),
+        mouse_keyboard_first: bool = False,
     ) -> None:
         self._backend = backend
         self._mouse = mouse
@@ -246,6 +247,7 @@ class PanelScroller:
         self._dom = dom
         self._override = override
         self._settle = settle
+        self._mouse_keyboard_first = bool(mouse_keyboard_first)
 
     def scroll_down(
         self,
@@ -266,7 +268,7 @@ class PanelScroller:
         # (extra, Chrome-hosted forms) DOM scrollTop mutation via CDP. Only
         # credited when a controller is actually wired - otherwise verify()
         # alone would report movement that never happened.
-        if self._dom is not None:
+        if self._dom is not None and not self._mouse_keyboard_first:
             for amount in attempts:
                 try:
                     self._dom(container, amount)
@@ -278,8 +280,8 @@ class PanelScroller:
                     return self._ok(SCROLL_METHOD_DOM, last_percent, container)
                 last_percent = container.vertical_scroll_percent
 
-        # Method 1 (preferred): the container's own UIA ScrollPattern.
-        if self._backend is not None and container.has_scroll_pattern:
+        # Method 1 (legacy UIA ScrollPattern — bypassed in Mouse+Keyboard-First mode).
+        if not self._mouse_keyboard_first and self._backend is not None and container.has_scroll_pattern:
             for amount in attempts:
                 try:
                     self._backend.scroll_container_pattern(container, amount, self._handle)
@@ -401,21 +403,33 @@ class PanelScroller:
             percent_after=container.vertical_scroll_percent,
         )
 
-    def _focus_wheel(self, container: ScrollContainer, pixels: int) -> bool:
-        """Move the cursor inside the panel, CLICK to focus it, then wheel down.
+    def _focus_wheel(self, container: ScrollContainer, pixels: int, direction: str = "down") -> bool:
+        """Move the cursor inside the panel, focus safely, then wheel.
 
-        A wheel event scrolls whichever pane sits under the cursor, so each
-        panel of a split form must be click-focused first - never the whole
-        window. Never sends a wheel without focusing.
+        In Mouse+Keyboard-First mode, aims at a safe non-control margin inside
+        the target panel (``left + 4, center_y``) so the wheel NEVER lands on a
+        ComboBox (which would hijack wheel events) and NEVER crosses into the
+        opposite panel. Caps each scroll step to ~55% of the visible panel
+        height so a single wheel burst never overshoots fields past the top of
+        the viewport.
         """
         if self._mouse is None or container.rect is None:
             return False
         try:
-            x, y = container.rect.center
-            self._mouse.move_to(int(x), int(y))
-            self._mouse.click(int(x), int(y))
-            notches = max(3, min(18, max(1, int(pixels)) // _NOTCH_PIXELS))
-            self._mouse.scroll("down", notches)
+            if self._mouse_keyboard_first:
+                x = container.rect.left + min(4, max(1, container.rect.width // 20))
+                y = container.rect.center[1]
+                self._mouse.move_to(int(x), int(y))
+                max_step_px = max(160, int(container.rect.height * 0.55)) if container.rect.height > 100 else 300
+                step_px = min(max(1, int(pixels)), max_step_px)
+                notches = max(2, min(7, step_px // 48))
+                self._mouse.scroll(direction, notches)
+            else:
+                x, y = container.rect.center
+                self._mouse.move_to(int(x), int(y))
+                self._mouse.click(int(x), int(y))
+                notches = max(3, min(18, max(1, int(pixels)) // _NOTCH_PIXELS))
+                self._mouse.scroll(direction, notches)
             return True
         except Exception:
             return False
